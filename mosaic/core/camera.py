@@ -55,11 +55,12 @@ class CameraDevice:
             except BaseException:
                 cam.close()
                 raise
-            self.cam, self.sim = cam, sim
+            self.cam = cam
+            self.sim = sim or type(transport).__name__ == "SimTransport"
             info = cam.info()
-        self.bus.emit("camera.connected", info=info, sim=sim)
+        self.bus.emit("camera.connected", info=info, sim=self.sim)
         self.bus.emit("camera.settings", settings=self.cam.s)
-        self.bus.log(f"camera connected ({'simulated' if sim else info.get('usb', 'USB')})")
+        self.bus.log(f"camera connected ({'simulated' if self.sim else info.get('usb', 'USB')})")
 
     def disconnect(self, reason=None):
         self.stop_live()

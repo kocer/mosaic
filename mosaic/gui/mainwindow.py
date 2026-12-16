@@ -1,0 +1,301 @@
+"""Main window: viewer in the centre, dockable panels, menus, status bar."""
+from __future__ import annotations
+
+import time
+
+import numpy as np
+from PyQt6 import QtCore, QtGui, QtWidgets
+
+from .. import __version__
+from ..core.camera import CameraDevice
+from ..core.events import Bus
+from ..core.profile import Profile
+from ..core.sequence import Sequencer
+from ..core.storage import Storage
+from . import theme
+from .bridge import QtBridge
+from .panels.camera import CameraPanel
+from .panels.log import LogPanel
+from .panels.sequence import SequencePanel
+from .viewer import STRETCHES, Viewer
+
+
+class Context:
+    """Everything the panels share."""
+
+    def __init__(self, app, transport_factory=None):
+        self.app = app
+        self.bus = Bus()
+        self.bridge = QtBridge(self.bus)
+        self.profile = Profile.load()
+        self.device = CameraDevice(self.bus, transport_factory=transport_factory)
+        self.storage = Storage(self.profile)
+        self.sequencer = Sequencer(self.bus, self.device, self.storage)
+        self.colors = theme.apply(app)
+        self.camera_panel = None
+        self.window = None
+
+    def error(self, message):
+        self.bus.log(message, "error")
+        if self.window is not None:
+            self.window.statusBar().showMessage(message, 8000)
+
+
+class ProfileDialog(QtWidgets.QDialog):
+    def __init__(self, profile: Profile, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Equipment and site")
+        self.p = profile
+        f = QtWidgets.QFormLayout(self)
+
+        def dspin(lo, hi, val, dec=1, suffix=""):
+            w = QtWidgets.QDoubleSpinBox()
+            w.setRange(lo, hi)
+            w.setDecimals(dec)
+            w.setSuffix(suffix)
+            w.setValue(val)
+            return w
+        self.telescope = QtWidgets.QLineEdit(profile.telescope)
+        self.focal = dspin(0, 20000, profile.focal_length_mm, 0, " mm")
+        self.focal.setSpecialValueText("unknown")
+        self.aperture = dspin(0, 2000, profile.aperture_mm, 0, " mm")
+        self.aperture.setSpecialValueText("unknown")
+        self.observer = QtWidgets.QLineEdit(profile.observer)
+        self.lat = dspin(-90, 90, profile.site_lat_deg or 0, 5, " deg")
+        self.lon = dspin(-180, 180, profile.site_lon_deg or 0, 5, " deg")
+        self.root = QtWidgets.QLineEdit(profile.storage_root)
+        browse = QtWidgets.QPushButton("...")
+        browse.clicked.connect(self._browse)
+        rrow = QtWidgets.QHBoxLayout()
+        rrow.addWidget(self.root)
+        rrow.addWidget(browse)
+        self.template = QtWidgets.QLineEdit(profile.name_template)
+        self.template.setToolTip("fields: {target} {type} {exposure} {gain} {offset} {bits} {bin} {date} {time} {seq}")
+        self.scale = QtWidgets.QLabel()
+        self.focal.valueChanged.connect(self._update_scale)
+        f.addRow("Telescope", self.telescope)
+        f.addRow("Focal length", self.focal)
+        f.addRow("Aperture", self.aperture)
+        f.addRow("Image scale", self.scale)
+        f.addRow("Observer", self.observer)
+        f.addRow("Latitude (N+)", self.lat)
+        f.addRow("Longitude (E+)", self.lon)
+        f.addRow("Save frames in", rrow)
+        f.addRow("File names", self.template)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok |
+                                        QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        f.addRow(bb)
+        self._update_scale()
+
+    def _browse(self):
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Save frames in", self.root.text())
+        if d:
+            self.root.setText(d)
+
+    def _update_scale(self):
+        fl = self.focal.value()
+        if fl > 0:
+            sc = 206.264806 * self.p.pixel_um / fl
+            self.scale.setText(f'{sc:.2f}"/px, field {3056 * sc / 60:.1f}\' x {2048 * sc / 60:.1f}\'')
+        else:
+            self.scale.setText("set the focal length")
+
+    def accept(self):
+        p = self.p
+        new = Profile(**{**p.__dict__})
+        new.telescope, new.focal_length_mm, new.aperture_mm = self.telescope.text(), self.focal.value(), self.aperture.value()
+        new.observer, new.site_lat_deg, new.site_lon_deg = self.observer.text(), self.lat.value(), self.lon.value()
+        new.storage_root, new.name_template = self.root.text(), self.template.text()
+        try:
+            new.validate()
+        except ValueError as e:
+            QtWidgets.QMessageBox.warning(self, "Profile", str(e))
+            return
+        p.__dict__.update(new.__dict__)
+        p.save()
+        super().accept()
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self, ctx: Context):
+        super().__init__()
+        self.ctx = ctx
+        ctx.window = self
+        self.setWindowTitle(f"mosaic {__version__}")
+        self.settings = QtCore.QSettings("mosaic", "mosaic")
+        self._fps_times = []
+
+        self.viewer = Viewer()
+        self.setCentralWidget(self.viewer)
+        self.viewer.hovered.connect(self._hovered)
+        self.viewer.stars_measured.connect(self._stars)
+
+        self.camera_panel = CameraPanel(ctx)
+        ctx.camera_panel = self.camera_panel
+        self.sequence_panel = SequencePanel(ctx)
+        self.log_panel = LogPanel(ctx)
+        self.docks = {}
+        self._dock("Camera", self.camera_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
+        self._dock("Sequence", self.sequence_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
+        self._dock("Log", self.log_panel, QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
+
+        self.pix_label = QtWidgets.QLabel()
+        self.fps_label = QtWidgets.QLabel()
+        self.star_label = QtWidgets.QLabel()
+        sb = self.statusBar()
+        for w in (self.star_label, self.fps_label, self.pix_label):
+            sb.addPermanentWidget(w)
+
+        self._build_toolbar()
+        self._build_menus()
+        ctx.bridge.event.connect(self.on_event)
+        geo = self.settings.value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+            self.restoreState(self.settings.value("state"))
+        else:
+            self.resize(1500, 950)
+        if self.settings.value("night", False, type=bool):
+            self.night_action.setChecked(True)
+        ctx.bus.log(f"mosaic {__version__} ready; frames are saved under {ctx.profile.storage_root}")
+
+    def _dock(self, title, widget, area):
+        d = QtWidgets.QDockWidget(title, self)
+        d.setObjectName(f"dock_{title}")
+        d.setWidget(widget)
+        self.addDockWidget(area, d)
+        self.docks[title] = d
+        return d
+
+    def _build_toolbar(self):
+        tb = self.addToolBar("View")
+        tb.setObjectName("toolbar_view")
+        tb.setMovable(False)
+        self.stretch = QtWidgets.QComboBox()
+        self.stretch.addItems(STRETCHES)
+        self.stretch.currentTextChanged.connect(self.viewer.set_stretch)
+        tb.addWidget(QtWidgets.QLabel(" Stretch "))
+        tb.addWidget(self.stretch)
+        tb.addSeparator()
+        fit = tb.addAction("Fit")
+        fit.setShortcut("F")
+        fit.triggered.connect(self.viewer.fit)
+        one = tb.addAction("1:1")
+        one.setShortcut("1")
+        one.triggered.connect(self.viewer.zoom_1to1)
+        cross = tb.addAction("Crosshair")
+        cross.setCheckable(True)
+        cross.setShortcut("C")
+        cross.toggled.connect(self.viewer.set_crosshair)
+        stars = tb.addAction("Stars")
+        stars.setCheckable(True)
+        stars.setChecked(True)
+        stars.toggled.connect(self._toggle_stars)
+
+    def _build_menus(self):
+        m = self.menuBar()
+        f = m.addMenu("&File")
+        op = f.addAction("Open FITS...")
+        op.setShortcut(QtGui.QKeySequence.StandardKey.Open)
+        op.triggered.connect(self.open_fits)
+        f.addSeparator()
+        q = f.addAction("Quit")
+        q.setShortcut(QtGui.QKeySequence.StandardKey.Quit)
+        q.triggered.connect(self.close)
+        v = m.addMenu("&View")
+        for d in self.docks.values():
+            v.addAction(d.toggleViewAction())
+        v.addSeparator()
+        self.night_action = v.addAction("Night mode (red)")
+        self.night_action.setCheckable(True)
+        self.night_action.setShortcut("Ctrl+N")
+        self.night_action.toggled.connect(self.set_night)
+        rl = v.addAction("Reset layout")
+        rl.triggered.connect(self.reset_layout)
+        t = m.addMenu("&Tools")
+        pr = t.addAction("Equipment and site...")
+        pr.triggered.connect(self.edit_profile)
+        h = m.addMenu("&Help")
+        ab = h.addAction("About")
+        ab.triggered.connect(lambda: QtWidgets.QMessageBox.about(
+            self, "mosaic", f"mosaic {__version__}\nAstro imaging for the QHY5III178 (open qhy178 driver).\nGPL-3.0-or-later"))
+
+    # --- actions -----------------------------------------------------------------------------
+    def set_night(self, on):
+        self.ctx.colors = theme.apply(self.ctx.app, night=on)
+        self.viewer.set_night(on)
+        self.settings.setValue("night", on)
+
+    def reset_layout(self):
+        for title, area in (("Camera", QtCore.Qt.DockWidgetArea.LeftDockWidgetArea),
+                            ("Sequence", QtCore.Qt.DockWidgetArea.RightDockWidgetArea),
+                            ("Log", QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)):
+            d = self.docks[title]
+            d.setFloating(False)
+            d.show()
+            self.addDockWidget(area, d)
+
+    def edit_profile(self):
+        if ProfileDialog(self.ctx.profile, self).exec():
+            self.ctx.bus.log("equipment and site profile saved")
+
+    def open_fits(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open FITS", self.ctx.profile.storage_root,
+                                                        "FITS (*.fits *.fit *.fts)")
+        if not path:
+            return
+        try:
+            from ..core.fitsio import read_fits
+            img, _hdr = read_fits(path)
+        except Exception as e:
+            self.ctx.error(f"cannot open {path}: {e}")
+            return
+        self.viewer.show_frame(img)
+        self.statusBar().showMessage(path, 5000)
+
+    def _toggle_stars(self, on):
+        self.viewer.analyse = on
+        if not on:
+            self.viewer.star_marks.clear()
+            self.star_label.setText("")
+
+    # --- events ------------------------------------------------------------------------------
+    def on_event(self, topic, data):
+        if topic == "camera.frame":
+            self.viewer.show_frame(data["image"], data["frame"])
+            now = time.monotonic()
+            self._fps_times = [t for t in self._fps_times if now - t < 2] + [now]
+            if len(self._fps_times) > 1:
+                fps = (len(self._fps_times) - 1) / (self._fps_times[-1] - self._fps_times[0])
+                f = data["frame"]
+                self.fps_label.setText(f"{data['source']}  {fps:.1f} fps  exp {f.exposure_us / 1e3:.1f} ms  ")
+        elif topic in ("camera.disconnected", "live.state") and not data.get("running", False):
+            self.fps_label.setText("")
+
+    def _hovered(self, v):
+        if v is None:
+            self.pix_label.setText("")
+        else:
+            x, y, val = v
+            self.pix_label.setText(f"x {x}  y {y}  value {val}  ")
+
+    def _stars(self, stars):
+        if stars:
+            hfr = float(np.median([s.hfr for s in stars]))
+            self.star_label.setText(f"{len(stars)} stars, HFR {hfr:.2f} px  ")
+        else:
+            self.star_label.setText("no stars  ")
+
+    def closeEvent(self, e):
+        self.settings.setValue("geometry", self.saveGeometry())
+        self.settings.setValue("state", self.saveState())
+        try:
+            if self.ctx.sequencer.state != "idle":
+                self.ctx.sequencer.abort()
+                self.ctx.sequencer.wait(10)
+            self.ctx.device.disconnect()
+        finally:
+            self.ctx.bridge.close()
+        e.accept()
