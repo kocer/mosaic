@@ -25,6 +25,9 @@ from .profile import config_dir
 
 
 def default_index_dir() -> Path:
+    """$MOSAIC_INDEX_DIR, else <data dir>/mosaic/astrometry."""
+    if os.environ.get("MOSAIC_INDEX_DIR"):
+        return Path(os.environ["MOSAIC_INDEX_DIR"])
     base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or base
@@ -45,8 +48,11 @@ class Solution:
     elapsed_s: float = 0.0
 
     def wcs(self):
-        from astropy.wcs import WCS
-        return WCS(self.header)
+        import warnings
+        from astropy.wcs import FITSFixedWarning, WCS
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FITSFixedWarning)
+            return WCS(self.header)
 
     def pixel_to_sky(self, x, y):
         """0-based pixel coordinates -> J2000 (ra, dec)."""
@@ -64,8 +70,11 @@ class Solution:
 
 
 def solution_from_header(header: dict, shape) -> Solution:
-    from astropy.wcs import WCS
-    w = WCS(header)
+    import warnings
+    from astropy.wcs import FITSFixedWarning, WCS
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FITSFixedWarning)   # a bare .wcs header has NAXIS = 0
+        w = WCS(header)
     h, wd = shape
     cx, cy = (wd - 1) / 2, (h - 1) / 2
     (ra, dec), (ra_up, dec_up), (ra_r, dec_r) = w.all_pix2world([[cx, cy], [cx, cy + 1], [cx + 1, cy]], 0)

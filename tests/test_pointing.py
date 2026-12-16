@@ -133,7 +133,8 @@ class FlakySolver:
 
 @needs_index
 def test_failed_solve_is_retried_with_a_longer_exposure():
-    r = Rig(FlakySolver(1, solver))
+    # 3 = every rung of the solve ladder (hinted, without scale, blind) fails at the first exposure
+    r = Rig(FlakySolver(3, solver))
     try:
         r.mount.goto(*M42)
         r.mount.wait_slew(timeout=10, poll=0.02)
@@ -234,3 +235,40 @@ def test_live_view_is_restarted_and_exposure_restored():
         r.camera.stop_live()
     finally:
         r.close()
+
+
+def test_solve_ladder_falls_back_when_the_focal_length_is_wrong():
+    """Hints that are wrong (here: the profile's focal length is off by 2x) must not make a
+    solvable frame unsolvable: the ladder drops the scale hint, then solves."""
+    from mosaic.core.events import Bus
+    from mosaic.core.pointing import Pointing
+    from mosaic.core.profile import Profile
+    from mosaic.core.solver import SolveError
+
+    calls = []
+
+    class FakeSolver:
+        def solve(self, image, scale_arcsec=None, ra=None, dec=None, **kw):
+            calls.append((scale_arcsec, ra))
+            if scale_arcsec is not None:
+                raise SolveError("no solution (with hints)")
+            raise _Solved()
+
+    class _Solved(Exception):
+        pass
+
+    p = Pointing(Bus(), None, None, FakeSolver(), Profile(focal_length_mm=400))
+    with pytest.raises(_Solved):
+        p._solve_ladder(None, 2.5, 83.8, -5.4)
+    assert calls == [(2.5, 83.8), (None, 83.8)]
+    calls.clear()
+
+    class NeverSolver(FakeSolver):
+        def solve(self, image, scale_arcsec=None, ra=None, dec=None, **kw):
+            calls.append((scale_arcsec, ra))
+            raise SolveError("nothing")
+
+    p.solver = NeverSolver()
+    with pytest.raises(SolveError):
+        p._solve_ladder(None, 2.5, 83.8, -5.4)
+    assert calls == [(2.5, 83.8), (None, 83.8), (None, None)]

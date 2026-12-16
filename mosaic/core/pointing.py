@@ -315,8 +315,7 @@ class Pointing:
     def _solve(self, image, binning, settings, pos, source) -> Solved:
         scale = self.profile.pixel_scale_arcsec(binning)
         ra_h, dec_h = pos if pos else (None, None)
-        sol = self.solver.solve(image, scale_arcsec=scale, ra=ra_h, dec=dec_h, radius_deg=self.hint_radius_deg,
-                                timeout_s=self.solve_timeout_s, cancel=self._abort)
+        sol = self._solve_ladder(image, scale, ra_h, dec_h)
         if settings is not None:
             ra, dec = sol.pixel_to_sky(*sensor_centre_pixel(settings, sol.shape))
         else:
@@ -333,6 +332,30 @@ class Pointing:
         self.bus.log(f"solved: {sol.describe()}" + (f"; mount off by {_fmt_arcsec(off)}" if off is not None else ""))
         self._suggest_focal_length(sol, binning)
         return solved
+
+    def _solve_ladder(self, image, scale, ra_h, dec_h):
+        """Hinted solve first; if that fails, the hints may be wrong (focal length in the profile,
+        a mount that lost its alignment): retry without the scale, then blind. A truly empty or
+        cloudy frame costs up to three solver timeouts before it is reported."""
+        attempts = [(scale, ra_h)]
+        if scale is not None and ra_h is not None:
+            attempts.append((None, ra_h))
+        if scale is not None or ra_h is not None:
+            attempts.append((None, None))
+        err = None
+        for i, (sc, ra) in enumerate(attempts):
+            if i:
+                what = "without the scale hint" if ra is not None else "blind"
+                self.bus.log(f"hinted solve failed ({err}); retrying {what}", "warning")
+            try:
+                return self.solver.solve(image, scale_arcsec=sc, ra=ra, dec=dec_h if ra is not None else None,
+                                         radius_deg=self.hint_radius_deg, timeout_s=self.solve_timeout_s,
+                                         cancel=self._abort)
+            except SolveError as e:
+                if self._abort.is_set():
+                    raise
+                err = e
+        raise err
 
     def _suggest_focal_length(self, sol, binning):
         p = self.profile
