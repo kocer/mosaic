@@ -12,6 +12,7 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 
 from qhy178 import analysis
 
+from ..core import astro
 from .bridge import run_async
 
 pg.setConfigOptions(imageAxisOrder="row-major", antialias=False)
@@ -101,6 +102,18 @@ class Viewer(QtWidgets.QWidget):
                                              symbol="o", pxMode=True)
         self.vb.addItem(self.star_marks, ignoreBounds=True)
 
+        # plate-solution overlay: centre mark and RA/Dec, north and east arrows
+        self.overlay_enabled = True
+        self._solution = None                     # solver.Solution shown by the overlay
+        self.wcs_lines = pg.PlotDataItem(connect="pairs")
+        self.wcs_label = pg.TextItem(anchor=(0, 1))
+        self.wcs_n = pg.TextItem("N", anchor=(0.5, 0.5))
+        self.wcs_e = pg.TextItem("E", anchor=(0.5, 0.5))
+        self._wcs_items = (self.wcs_lines, self.wcs_label, self.wcs_n, self.wcs_e)
+        for it in self._wcs_items:
+            it.setVisible(False)
+            self.vb.addItem(it, ignoreBounds=True)
+
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.glw)
@@ -122,7 +135,7 @@ class Viewer(QtWidgets.QWidget):
         if self._image is not None and name != "Manual":
             self._set_levels(self._image)
 
-    def set_night(self, night):
+    def set_night(self, night, colors=None):
         self.night = night
         self._apply_lut()
         col = (200, 30, 30) if night else (230, 200, 80)
@@ -133,6 +146,72 @@ class Viewer(QtWidgets.QWidget):
             ln.setPen(pg.mkPen(col, width=1.5))
         self.glw.setBackground("#050000" if night else "#0b0c0e")
         self.star_marks.setPen(pg.mkPen((200, 30, 30) if night else (255, 210, 60), width=1.2))
+        # the overlay takes the theme's accent (red-only in night mode)
+        self.set_overlay_color(colors["accent"] if colors else ((200, 30, 30) if night else (91, 155, 230)))
+
+    def set_overlay_color(self, color):
+        """Colour of the solution overlay (a theme colour: red in night mode)."""
+        c = QtGui.QColor(*color) if isinstance(color, tuple) else QtGui.QColor(color)
+        self._overlay_color = (c.red(), c.green(), c.blue())
+        self.wcs_lines.setPen(pg.mkPen(self._overlay_color, width=1.5))
+        for t in (self.wcs_label, self.wcs_n, self.wcs_e):
+            t.setColor(self._overlay_color)
+
+    def set_solution(self, solution):
+        """Show a plate solution (solver.Solution) of the image on screen: centre RA/Dec and
+        north/east arrows. It stays while frames of the same size follow (the camera did not
+        rotate); clear_solution() removes it, e.g. when the mount slews."""
+        self._solution = solution
+        if solution is not None:
+            self._layout_overlay(solution)
+        self._draw_overlay()
+
+    def clear_solution(self):
+        self._solution = None
+        self._draw_overlay()
+
+    def set_overlay_enabled(self, on):
+        self.overlay_enabled = on
+        self._draw_overlay()
+
+    @property
+    def overlay_visible(self):
+        return self.wcs_lines.isVisible()
+
+    def _draw_overlay(self):
+        """Show the overlay if it belongs to an image of the size on screen (cheap: per frame)."""
+        sol = self._solution
+        show = bool(self.overlay_enabled and sol is not None and self._image is not None
+                    and tuple(self._image.shape[:2]) == tuple(sol.shape))
+        for it in self._wcs_items:
+            it.setVisible(show)
+
+    def _layout_overlay(self, sol):
+        """Overlay geometry in image pixels: arrows towards north and east from the centre."""
+        h, w = sol.shape
+        cx, cy = (w - 1) / 2, (h - 1) / 2
+        L = 0.15 * min(w, h)
+        step = 0.1 * min(sol.width_deg, sol.height_deg)
+        wcs = sol.wcs()
+        dec_n = sol.dec + step if sol.dec + step <= 90 else sol.dec - step
+        sign_n = 1.0 if sol.dec + step <= 90 else -1.0
+        cos_d = max(np.cos(np.radians(sol.dec)), 1e-6)
+        (xn, yn), (xe, ye) = wcs.all_world2pix([[sol.ra, dec_n], [sol.ra + step / cos_d, sol.dec]], 0)
+        pts = []
+        for (px, py), sign, label in (((xn, yn), sign_n, self.wcs_n), ((xe, ye), 1.0, self.wcs_e)):
+            v = np.array([px - cx, py - cy]) * sign
+            v = v / (np.hypot(*v) or 1.0) * L
+            tip = np.array([cx, cy]) + v
+            back, side = -0.12 * v, np.array([-v[1], v[0]]) * 0.06
+            pts += [(cx, cy), tuple(tip), tuple(tip), tuple(tip + back + side), tuple(tip), tuple(tip + back - side)]
+            label.setPos(*(np.array([cx, cy]) + v * 1.12))
+        m = 0.02 * min(w, h)                     # centre cross
+        pts += [(cx - m, cy), (cx + m, cy), (cx, cy - m), (cx, cy + m)]
+        xs, ys = zip(*pts)
+        self.wcs_lines.setData(xs, ys)
+        self.wcs_label.setText(f"{astro.hms(sol.ra)} {astro.dms(sol.dec)}  rot {sol.rotation_deg:.1f}°"
+                               f"{' (mirrored)' if sol.flipped else ''}  {sol.scale_arcsec:.2f}\"/px")
+        self.wcs_label.setPos(cx + m, cy - m)
 
     def set_crosshair(self, on):
         for ln in (self.cross_h, self.cross_v):
@@ -155,6 +234,11 @@ class Viewer(QtWidgets.QWidget):
     @property
     def image(self):
         return self._image
+
+    @property
+    def frame(self):
+        """The qhy178 Frame of the image on screen, or None (e.g. an opened file)."""
+        return self._frame
 
     # --- drawing -----------------------------------------------------------------------------
     def _apply_lut(self):
@@ -203,6 +287,7 @@ class Viewer(QtWidgets.QWidget):
             self.fit()
             self.star_marks.clear()
         self._place_crosshair()
+        self._draw_overlay()
         if self.analyse and not self._analysing:
             self._analysing = True
             run_async(_measure, image, on_done=self._stars_done, on_error=self._stars_failed)

@@ -1,4 +1,5 @@
-"""Mount panel: connect, position, goto/sync by coordinates, stop, time/site upload."""
+"""Mount panel: connect, position, goto/sync by coordinates, stop, time/site upload, and plate
+solving: solve & sync, centre on target (core.pointing.Pointing) with progress and abort."""
 from __future__ import annotations
 
 import datetime as _dt
@@ -9,7 +10,9 @@ import re
 from PyQt6 import QtCore, QtWidgets
 
 from ...core import astro, catalog
+from ...core.pointing import PointingBusy
 from ..bridge import run_async
+from .camera import ExposureEdit
 
 _SEX = re.compile(r"^\s*([+-]?)\s*(\d+(?:\.\d*)?)(?:[\s:hd°*]+(\d+(?:\.\d*)?))?(?:[\s:m'′]+(\d+(?:\.\d*)?))?[\s\"s″]*$")
 
@@ -90,6 +93,31 @@ class MountPanel(QtWidgets.QWidget):
         self.time_btn.setToolTip("upload this computer's time, date and the profile's site to the hand box")
         self.time_btn.clicked.connect(self.send_time)
 
+        self.pointing = ctx.pointing
+        self.solve_exposure = ExposureEdit()
+        self.solve_exposure.setValue(2.0)
+        self.solve_exposure.setToolTip("exposure of the frames taken for plate solving (doubled after a failed solve)")
+        self.tolerance = QtWidgets.QDoubleSpinBox()
+        self.tolerance.setRange(1, 3600)
+        self.tolerance.setDecimals(0)
+        self.tolerance.setSuffix(" \"")
+        self.tolerance.setValue(30)
+        self.tolerance.setToolTip("centring stops once the target is this close to the sensor centre")
+        self.solve_sync_btn = QtWidgets.QPushButton("Solve && sync")
+        self.solve_sync_btn.setToolTip("take a frame, plate-solve it and sync the mount to the result")
+        self.solve_sync_btn.clicked.connect(self.solve_and_sync)
+        self.center_btn = QtWidgets.QPushButton("Center on target")
+        self.center_btn.setToolTip("goto, solve, correct and repeat until the target coordinates are centred")
+        self.center_btn.clicked.connect(self.center)
+        self.abort_btn = QtWidgets.QPushButton("Abort")
+        self.abort_btn.clicked.connect(lambda: run_async(self.pointing.abort))
+        self.solve_progress = QtWidgets.QProgressBar()
+        self.solve_progress.setTextVisible(True)
+        self.solve_progress.setFormat("")
+        self.solve_info = QtWidgets.QLabel("")
+        self.solve_info.setWordWrap(True)
+        self._camera_connected = ctx.device.connected
+
         conn = QtWidgets.QGroupBox("Connection")
         cl = QtWidgets.QGridLayout(conn)
         cl.addWidget(self.port, 0, 0)
@@ -110,10 +138,22 @@ class MountPanel(QtWidgets.QWidget):
         tl.addWidget(self.dec_in, 3, 0, 1, 2)
         tl.addWidget(self.goto_btn, 4, 0)
         tl.addWidget(self.sync_btn, 4, 1)
+        ps = QtWidgets.QGroupBox("Plate solving")
+        sl = QtWidgets.QGridLayout(ps)
+        sl.addWidget(QtWidgets.QLabel("Exposure"), 0, 0)
+        sl.addWidget(self.solve_exposure, 0, 1)
+        sl.addWidget(QtWidgets.QLabel("Tolerance"), 1, 0)
+        sl.addWidget(self.tolerance, 1, 1)
+        sl.addWidget(self.solve_sync_btn, 2, 0)
+        sl.addWidget(self.center_btn, 2, 1)
+        sl.addWidget(self.solve_progress, 3, 0)
+        sl.addWidget(self.abort_btn, 3, 1)
+        sl.addWidget(self.solve_info, 4, 0, 1, 2)
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(conn)
         lay.addWidget(pos)
         lay.addWidget(tgt)
+        lay.addWidget(ps)
         lay.addWidget(self.stop_btn)
         lay.addWidget(self.time_btn)
         lay.addStretch()
@@ -133,6 +173,7 @@ class MountPanel(QtWidgets.QWidget):
         self.port.setEnabled(not on)
         for w in (self.goto_btn, self.sync_btn, self.stop_btn, self.time_btn):
             w.setEnabled(on)
+        self._update_solve_buttons()
         if not on:
             for w in (self.pos_ra, self.pos_dec, self.pos_altaz):
                 w.setText("-")
@@ -209,7 +250,87 @@ class MountPanel(QtWidgets.QWidget):
         run_async(self.mount.set_time_and_site, p.site_lat_deg, p.site_lon_deg,
                   on_error=lambda e: self.ctx.error(f"time/site: {e}"))
 
+    # --- plate solving -------------------------------------------------------------------------
+    def _update_solve_buttons(self):
+        busy = self.pointing.busy
+        ready = self.mount.connected and self._camera_connected and not busy
+        self.solve_sync_btn.setEnabled(ready)
+        self.center_btn.setEnabled(ready)
+        self.abort_btn.setEnabled(busy)
+        need = "" if self.mount.connected and self._camera_connected else "needs the mount and the camera connected"
+        for w in (self.solve_sync_btn, self.center_btn):
+            w.setStatusTip(need)
+
+    def solve_and_sync(self):
+        self._start_solving("solving...")
+        run_async(self.pointing.solve_and_sync, exposure_s=self.solve_exposure.value(), on_error=self._solve_error)
+
+    def center(self):
+        try:
+            ra, dec = self._target()
+        except ValueError as e:
+            self.ctx.error(str(e))
+            return
+        self._start_solving(f"centring on {astro.hms(ra)} {astro.dms(dec)}...")
+        self.solve_progress.setRange(0, 5)
+        run_async(self.pointing.center, ra, dec, tolerance_arcsec=self.tolerance.value(), max_iterations=5,
+                  exposure_s=self.solve_exposure.value(), on_error=self._solve_error)
+
+    def _start_solving(self, text):
+        self._set_info_style("")
+        self.solve_info.setText(text)
+        self.solve_progress.setRange(0, 0)          # busy until the first progress event
+        self.solve_progress.setFormat("")
+
+    def _set_info_style(self, name):
+        """Object name "warn" colours the label through the theme's stylesheet."""
+        self.solve_info.setObjectName(name)
+        self.solve_info.style().unpolish(self.solve_info)
+        self.solve_info.style().polish(self.solve_info)
+
+    def _solve_error(self, e):
+        # failures inside an operation arrive as pointing.finished; this is for refusals (busy, ...)
+        if isinstance(e, PointingBusy):
+            self.ctx.error(f"plate solving: {e}")
+
+    def _pointing_event(self, topic, data):
+        if topic == "pointing.state":
+            self._update_solve_buttons()
+        elif topic == "pointing.progress":
+            it, n = data["iteration"], data["max_iterations"]
+            parts = []
+            if it:
+                self.solve_progress.setRange(0, n)
+                self.solve_progress.setValue(it - (0 if data["stage"] == "solved" else 1))
+                self.solve_progress.setFormat(f"{it}/{n}")
+                parts.append(f"iteration {it}/{n}")
+            parts.append(data["stage"] + (f" {data['exposure_s']:g} s" if data["stage"] == "exposing" else ""))
+            if data["residual_arcsec"] is not None:
+                parts.append(f"off by {_arcsec(data['residual_arcsec'])}")
+            if data["rotation_deg"] is not None:
+                parts.append(f"rotation {data['rotation_deg']:.1f}°")
+            self.solve_info.setText(", ".join(parts))
+        elif topic == "pointing.solve_failed":
+            nxt = data["retry_exposure_s"]
+            self.solve_info.setText(f"no solution at {data['exposure_s']:g} s" + (f"; retrying at {nxt:g} s" if nxt else ""))
+        elif topic == "pointing.finished" and data["operation"] in ("center", "sync"):
+            self.solve_progress.setRange(0, 1)
+            self.solve_progress.setValue(1 if data["success"] else 0)
+            self.solve_progress.setFormat("done" if data["success"] else ("aborted" if data["aborted"] else "failed"))
+            text = data["message"]
+            if data["rotation_deg"] is not None:
+                text += f"; field rotation {data['rotation_deg']:.1f}°"
+            self.solve_info.setText(text)
+            self._set_info_style("" if data["success"] or data["aborted"] else "warn")
+
     def on_event(self, topic, data):
+        if topic.startswith("pointing."):
+            self._pointing_event(topic, data)
+            return
+        if topic in ("camera.connected", "camera.disconnected"):
+            self._camera_connected = topic == "camera.connected"
+            self._update_solve_buttons()
+            return
         if topic == "mount.connected":
             i = data["info"]
             self.status.setText(f"{i['product']} {i['firmware']} ({i['mode']})" + ("  [sim]" if i.get("sim") else ""))
@@ -228,3 +349,7 @@ class MountPanel(QtWidgets.QWidget):
                 self.pos_altaz.setText(f"{alt:+.1f}° / {az:.1f}°")
             else:
                 self.pos_altaz.setText("set the site in Equipment and site")
+
+
+def _arcsec(v):
+    return f"{v / 60:.1f}'" if v >= 60 else f"{v:.1f}\""

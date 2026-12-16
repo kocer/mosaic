@@ -31,7 +31,7 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `camera.connected` | `info` (dict), `sim` (bool) | CameraDevice |
 | `camera.disconnected` | `reason` (str or None) | CameraDevice |
 | `camera.settings` | `settings` (qhy178.Settings) | CameraDevice |
-| `camera.frame` | `frame` (qhy178.Frame), `image` (ndarray), `source` ("live" or "sequence") | CameraDevice / Sequencer |
+| `camera.frame` | `frame` (qhy178.Frame), `image` (ndarray), `source` ("live", "sequence" or "pointing") | CameraDevice / Sequencer / Pointing |
 | `camera.error` | `message` | CameraDevice |
 | `live.state` | `running` (bool) | CameraDevice |
 | `sequence.state` | `state` ("idle", "running", "paused", "stopping"), `sequence` | Sequencer |
@@ -47,6 +47,17 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `library.scanned` | `root`, `files`, `read`, `reused`, `removed`, `errors`, `elapsed_s` | Library |
 | `library.changed` | `paths` (list of absolute paths), `reason` ("added", "metrics", "decision") | Library |
 | `library.progress` | `done`, `total`, `running` (bool) | Library |
+| `mount.connected` | `info` (dict: product, firmware, mode, site_lat, site_lon_east, sim) | MountDevice |
+| `mount.disconnected` | (none) | MountDevice |
+| `mount.position` | `ra`, `dec` (J2000), `ra_jnow`, `dec_jnow`, `slewing` (bool); every `poll_s` | MountDevice |
+| `mount.goto` | `ra`, `dec` (J2000 target); a slew was started (polling can miss a short one) | MountDevice |
+| `mount.error` | `message` | MountDevice |
+| `pointing.state` | `busy` (bool), `operation` ("solve", "sync", "center") | Pointing |
+| `pointing.progress` | `operation`, `iteration`, `max_iterations` (None outside centring), `stage` ("slewing", "settling", "exposing", "solving", "solved", "syncing"), `target_ra`, `target_dec`, `residual_arcsec`, `rotation_deg` (None until solved), `exposure_s` | Pointing |
+| `pointing.solved` | `solved` (pointing.Solved), `solution` (solver.Solution), `ra`, `dec` (J2000 of the sensor centre), `rotation_deg`, `flipped`, `scale_arcsec`, `binning`, `source` ("camera" or "image"), `mount_offset_arcsec` (None without a mount), `image` | Pointing |
+| `pointing.solve_failed` | `message`, `exposure_s`, `retry_exposure_s` (None: no retry left), `attempt` | Pointing |
+| `pointing.synced` | `ra`, `dec`, `correction_arcsec` (how far the mount was off), `rotation_deg` | Pointing |
+| `pointing.finished` | `operation`, `success`, `aborted` (bool), `message`, `iterations`, `residual_arcsec`, `solved`, `rotation_deg` | Pointing |
 | `log` | `level` ("info", "warning", "error"), `message` | anyone |
 
 ## Core modules (phase 1)
@@ -83,6 +94,31 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   the library's own thread; grading flags outliers per night/target/type with a reason. Follows
   `sequence.saved`. Never moves or deletes files.
 
+## Core modules (phase 2: mount and pointing)
+
+* `core/astro.py`: Julian dates, sidereal time, precession (J2000 <-> JNow), alt/az, formatting.
+* `core/mount.py`: Meade LX200 protocol, `MountDevice` (J2000 in and out, JNow to the controller,
+  position polling) and `SimLX200Port`, a simulated Autostar. The simulated mount also knows where
+  the telescope REALLY points (`true_radec()`): its pointing model is off by a configurable fixed
+  error (axis index errors in RA and Dec), each goto adds normal noise, and tracking drifts by
+  arcsec/min after a slew; a sync makes the mount's model agree with the sky at that point.
+* `core/solver.py`: plate solving with a local astrometry.net (`solve-field` in its own process;
+  scale and position hints, cancel, timeout) and the `Solution` (centre, scale, rotation, parity
+  from the WCS).
+* `core/skysim.py`: `SkySimTransport`, a `qhy178.sim.SimTransport` whose star field is the
+  catalogue sky at the simulated mount's true pointing (precessed from JNow to J2000) through an
+  `Optics` description (focal length, camera rotation, mirror). Stars come from the 5204-5206
+  index files via `query-starkd`, fetched per ~1x1 deg sky tile (all index files of a tile queried
+  in parallel) and cached in memory; brightness by index level. The full-sensor field is redrawn
+  only when the pointing moved by a tenth of a pixel; ROI, binning, exposure, gain and noise are
+  the base simulator's.
+* `core/pointing.py`: `Pointing` (solve the current frame, solve an image, sync, solve & sync,
+  centre on a target with goto -> expose -> solve -> sync/offset -> goto until within tolerance;
+  failed solves are retried at twice the exposure; abortable). It takes the camera through
+  `CameraDevice` ownership like the Sequencer, restores the exposure afterwards and restarts live
+  view if it had stopped it. Positions are those of the sensor centre, also for ROI or binned
+  frames.
+
 ## GUI (phase 1)
 
 Main window with dockable, persistent panels: image viewer (pyqtgraph: GPU LUT, histogram and
@@ -94,10 +130,20 @@ sortable frame table with metrics and flags, HFR/stars/background over time, FIT
 reject with A/R/U, previous/next with P/N, open folder), log. Dark theme and a
 red night-vision mode.
 
+Phase 2 additions: mount panel (connect, position, catalogue lookup, goto/sync, and a plate
+solving group: solve exposure, tolerance, "Solve & sync", "Center on target" with iteration
+progress, residual, field rotation and abort); "Solve" toolbar action (solves the image in the
+viewer on a worker thread) and a toggleable solution overlay on the viewer (centre RA/Dec,
+rotation, scale, north and east arrows; in the theme's accent colour, red at night; cleared when
+the mount slews or a frame of another size arrives); the Equipment dialog offers the focal length
+that the last solved scale implies. The camera panel's simulated camera can show "random stars"
+or "sky at the simulated mount" (`mosaic --sim --sky`).
+
 ## Later phases
 
 2. Mount (Meade LX200 protocol: goto, sync, pulse guide) and plate solving (astrometry.net, then
-   an own quad-hash solver on a Gaia catalog); centre-on-target; field rotation.
+   an own quad-hash solver on a Gaia catalog); centre-on-target; field rotation. Done up to the
+   own solver: see "Core modules (phase 2)".
 3. Registration and stacking; live stacking.
 4. Mosaic planning, capture (goto + solve per panel) and assembly (reprojection onto a common
    WCS, background matching, seam blending).

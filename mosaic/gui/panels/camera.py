@@ -35,6 +35,16 @@ class CameraPanel(QtWidgets.QWidget):
         self.status = QtWidgets.QLabel("not connected")
         self.status.setObjectName("value")
         self.sim = QtWidgets.QCheckBox("Simulated camera")
+        self.sim_source = QtWidgets.QComboBox()
+        self.sim_source.addItems(["random stars", "sky at the simulated mount"])
+        self.sim_source.setToolTip("what the simulated camera sees; the sky comes from the astrometry.net index "
+                                   "files where the simulated mount really points")
+        why = ctx.sky_catalogue().why_unavailable()
+        if why:
+            self.sim_source.model().item(1).setEnabled(False)
+            self.sim_source.setItemData(1, why, QtCore.Qt.ItemDataRole.ToolTipRole)
+        self.sim_source.setEnabled(False)
+        self.sim.toggled.connect(lambda on: self.sim_source.setEnabled(on and not self.dev.connected))
         self.connect_btn = QtWidgets.QPushButton("Connect")
         self.connect_btn.setObjectName("primary")
         self.connect_btn.clicked.connect(self.toggle_connect)
@@ -68,6 +78,7 @@ class CameraPanel(QtWidgets.QWidget):
         cl.addWidget(self.status)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.sim)
+        row.addWidget(self.sim_source)
         row.addStretch()
         row.addWidget(self.connect_btn)
         cl.addLayout(row)
@@ -116,6 +127,7 @@ class CameraPanel(QtWidgets.QWidget):
         self.connect_btn.setText("Disconnect" if on else "Connect")
         self.connect_btn.setEnabled(True)
         self.sim.setEnabled(not on)
+        self.sim_source.setEnabled(not on and self.sim.isChecked())
         self.settings_box.setEnabled(on)
         self.live_btn.setEnabled(on)
         if not on:
@@ -144,8 +156,9 @@ class CameraPanel(QtWidgets.QWidget):
             return
         self.connect_btn.setEnabled(False)
         self.status.setText("connecting... (loading firmware if needed)")
+        sky = self.sim.isChecked() and self.sim_source.currentIndex() == 1
         run_async(self.dev.connect, sim=self.sim.isChecked(), on_done=lambda _: None,
-                  on_error=self._connect_failed)
+                  transport_factory=self.ctx.make_sky_transport if sky else None, on_error=self._connect_failed)
 
     def _connect_failed(self, e):
         self.status.setText("not connected")
