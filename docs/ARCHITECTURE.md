@@ -62,6 +62,9 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `stack.progress` | `fraction` (0..1), `message` | StackRunner |
 | `stack.live` | `image` (float32 running mean, or None before a reference), `frames_used`, `frames_rejected`, `rejected` (list of {`path`, `reason`}, newest last), `last` (dict: `path`, `accepted`, `reason`, `registration`, `ms`, ...), `reference` (path or None), `pending`, `total_exposure_s` | LiveStacker (after every frame) |
 | `stack.live_state` | `enabled` (bool), `frames_used` | LiveStacker (enable, disable, reset) |
+| `assembly.state` | `state` ("running", "done", "failed", "cancelled"), `message`, `record` (dict or None), `image` (float32 mosaic for display, binned to at most 16 MP, or None) | AssemblyRunner |
+| `assembly.progress` | `fraction` (0..1), `message` | AssemblyRunner |
+| `assembly.panels` | `panels` (list of {`path`, `wcs_source` ("header" or "solved"), `xi`, `eta`: outline in degrees east/north of the centre}), `outline` ({`xi`, `eta`} of the output frame), `shape`, `wcs` (output TAN keywords), `centre` (ra, dec); once every panel has a WCS | AssemblyRunner |
 | `log` | `level` ("info", "warning", "error"), `message` | anyone |
 
 ## Core modules (phase 1)
@@ -147,6 +150,27 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   view if it had stopped it. Positions are those of the sensor centre, also for ROI or binned
   frames.
 
+## Core modules (phase 4: mosaics)
+
+* `core/assembly.py`: assembling panel images (typically stacks) into one mosaic. Each panel's
+  WCS comes from its header or, when it has none, from plate solving (hints from the panels
+  already known). Output: a TAN projection, never mirrored, centred on the mosaic (or the user's
+  centre), at the median panel scale and the mean panel rotation (or the user's; "north up" is
+  rotation 0, +y north). Output pixel -> panel pixel is computed exactly by astropy on a node
+  lattice and interpolated by cubic convolution, verified against the exact mapping (error
+  < 0.01 px, recorded per panel), rounded to cv2.remap's 1/32 px and resampled with
+  `cv2.remap` (Lanczos4, cubic, linear). Background matching per overlapping pair (star flux
+  ratio for the scale, sigma-clipped difference of star-masked 8x8 block medians for the
+  offset), solved globally by least squares with the median of each connected group held; a lone
+  panel is set to the others' background level. Blending: feathered weights (distance to the
+  panel's valid-data edge) times the stacking weight map `<name>_weights.fits` if present;
+  "average" and "none" (no blending) for debugging. Tiles run in worker processes, written
+  straight into the output FITS; tiled and untiled runs give identical files (tested). Output:
+  float32 FITS with the WCS, `<name>_weights.fits`, and a JSON record (per panel: WCS source,
+  scale and offset corrections, mapping accuracy; per pair: measured scale, offset, residual).
+  `export_preview` writes a 16-bit stretched PNG/TIFF. `AssemblyRunner` runs one assembly at a
+  time from a thread with progress and cancel.
+
 ## GUI (phase 1)
 
 Main window with dockable, persistent panels: image viewer (pyqtgraph: GPU LUT, histogram and
@@ -170,6 +194,14 @@ the mount slews or a frame of another size arrives); the Equipment dialog offers
 that the last solved scale implies. The camera panel's simulated camera can show "random stars"
 or "sky at the simulated mount" (`mosaic --sim --sky`).
 
+Phase 4 additions: the "Mosaic assembly" panel (Tools > Assemble mosaic...): panel files or a
+folder (stacking weight maps left out), each with its WCS status, a footprint map (pyqtgraph;
+east left, north up; panel outlines in the accent colour, plate-solved ones in the warning colour,
+the output frame dashed; all from `ctx.colors`, so red in night mode), output centre / scale /
+rotation / north up, background matching, blending and feather width, interpolation, output file;
+run with progress and cancel; the result in the viewer with its WCS as the solution overlay; a
+16-bit stretched PNG/TIFF preview export.
+
 ## Later phases
 
 2. Mount (Meade LX200 protocol: goto, sync, pulse guide) and plate solving (astrometry.net, then
@@ -178,7 +210,7 @@ or "sky at the simulated mount" (`mosaic --sim --sky`).
 3. Registration and stacking; live stacking.
 3. Registration and stacking; live stacking (done: see the core modules above).
 4. Mosaic planning, capture (goto + solve per panel) and assembly (reprojection onto a common
-   WCS, background matching, seam blending).
+   WCS, background matching, seam blending). Assembly done: see "Core modules (phase 4)".
 5. Planetary: lucky imaging (quality ranking, multi-point alignment, stacking, wavelets) and
    derotation of rotating planets.
 6. Guiding (drift from plate solving; ROI guiding with the main camera).
