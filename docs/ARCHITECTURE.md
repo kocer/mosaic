@@ -66,6 +66,9 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `mosaic.panel` | `panel` (id, "P12"), `state` ("centring", "capturing", "done", "failed", "skipped", "planned"), `frames_done`, `frames_total` (LIGHT frames per panel), `attempt` (centring attempt or None), `message`, `solved` (dict: ra, dec, rotation_deg, residual_arcsec, ... or None) | MosaicRunner (state changes and every saved frame) |
 | `mosaic.progress` | `panels_done`, `panels_total`, `frames_done`, `frames_total`, `current` (panel id or None) | MosaicRunner (with every `mosaic.panel`) |
 | `mosaic.finished` | `completed` (bool), `aborted` (bool), `message`, `done`, `failed`, `skipped` (lists of panel ids) | MosaicRunner |
+| `assembly.state` | `state` ("running", "done", "failed", "cancelled"), `message`, `record` (dict or None), `image` (float32 mosaic for display, binned to at most 16 MP, or None) | AssemblyRunner |
+| `assembly.progress` | `fraction` (0..1), `message` | AssemblyRunner |
+| `assembly.panels` | `panels` (list of {`path`, `wcs_source` ("header" or "solved"), `xi`, `eta`: outline in degrees east/north of the centre}), `outline` ({`xi`, `eta`} of the output frame), `shape`, `wcs` (output TAN keywords), `centre` (ra, dec); once every panel has a WCS | AssemblyRunner |
 | `log` | `level` ("info", "warning", "error"), `message` | anyone |
 
 ## Core modules (phase 1)
@@ -174,6 +177,24 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   resumable: a restart re-centres a partly shot panel and takes only its missing frames. Pause,
   abort, skip (the current or any panel) and redo. The camera's ROI/binning from the start of
   the run is put back before each centring (the sequence may use a small ROI) and at the end.
+* `core/assembly.py`: assembling panel images (typically stacks) into one mosaic. Each panel's
+  WCS comes from its header or, when it has none, from plate solving (hints from the panels
+  already known). Output: a TAN projection, never mirrored, centred on the mosaic (or the user's
+  centre), at the median panel scale and the mean panel rotation (or the user's; "north up" is
+  rotation 0, +y north). Output pixel -> panel pixel is computed exactly by astropy on a node
+  lattice and interpolated by cubic convolution, verified against the exact mapping (error
+  < 0.01 px, recorded per panel), rounded to cv2.remap's 1/32 px and resampled with
+  `cv2.remap` (Lanczos4, cubic, linear). Background matching per overlapping pair (star flux
+  ratio for the scale, sigma-clipped difference of star-masked 8x8 block medians for the
+  offset), solved globally by least squares with the median of each connected group held; a lone
+  panel is set to the others' background level. Blending: feathered weights (distance to the
+  panel's valid-data edge) times the stacking weight map `<name>_weights.fits` if present;
+  "average" and "none" (no blending) for debugging. Tiles run in worker processes, written
+  straight into the output FITS; tiled and untiled runs give identical files (tested). Output:
+  float32 FITS with the WCS, `<name>_weights.fits`, and a JSON record (per panel: WCS source,
+  scale and offset corrections, mapping accuracy; per pair: measured scale, offset, residual).
+  `export_preview` writes a 16-bit stretched PNG/TIFF. `AssemblyRunner` runs one assembly at a
+  time from a thread with progress and cancel.
 
 ## GUI (phase 1)
 
@@ -209,6 +230,13 @@ rotation, panel field (profile + the Sequence panel's ROI/bin, or the last plate
 object, start corner, estimate, visibility, save/load, and run/pause/abort/skip/redo/reset with a
 per-panel table and overall progress. The Sequence panel's LIGHT steps are the template shot at
 every panel; plans are saved under `<storage root>/mosaics/` unless saved elsewhere.
+Phase 4 additions: the "Mosaic assembly" panel (Tools > Assemble mosaic...): panel files or a
+folder (stacking weight maps left out), each with its WCS status, a footprint map (pyqtgraph;
+east left, north up; panel outlines in the accent colour, plate-solved ones in the warning colour,
+the output frame dashed; all from `ctx.colors`, so red in night mode), output centre / scale /
+rotation / north up, background matching, blending and feather width, interpolation, output file;
+run with progress and cancel; the result in the viewer with its WCS as the solution overlay; a
+16-bit stretched PNG/TIFF preview export.
 
 ## Later phases
 
@@ -220,6 +248,7 @@ every panel; plans are saved under `<storage root>/mosaics/` unless saved elsewh
 4. Mosaic planning, capture (goto + solve per panel) and assembly (reprojection onto a common
    WCS, background matching, seam blending). Planning and capture done (see "Core modules
    (phase 4)"); assembly to do.
+   WCS, background matching, seam blending). Assembly done: see "Core modules (phase 4)".
 5. Planetary: lucky imaging (quality ranking, multi-point alignment, stacking, wavelets) and
    derotation of rotating planets.
 6. Guiding (drift from plate solving; ROI guiding with the main camera).

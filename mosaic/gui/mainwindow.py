@@ -7,6 +7,7 @@ import numpy as np
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from .. import __version__
+from ..core.assembly import AssemblyRunner
 from ..core.calibration import Library, LiveCalibration, MasterBuilder, StepTracker
 from ..core.camera import CameraDevice
 from ..core.events import Bus
@@ -23,6 +24,7 @@ from ..core.stacking import StackRunner
 from ..core.storage import Storage
 from . import theme
 from .bridge import QtBridge, run_async
+from .panels.assembly import AssemblyPanel
 from .panels.calibration import CalibrationPanel
 from .panels.camera import CameraPanel
 from .panels.log import LogPanel
@@ -65,6 +67,7 @@ class Context:
         self.library.attach()
         self.stacker = StackRunner(self.bus, self.calib_library, self.library)
         self.live_stacker = LiveStacker(self.bus, self.calib_library)
+        self.assembler = AssemblyRunner(self.bus, self.solver)
         self.colors = theme.apply(app)
         self.camera_panel = None
         self.window = None
@@ -206,6 +209,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sessions_panel = SessionsPanel(ctx)
         self.stack_panel = StackPanel(ctx)
         self.mosaic_panel = MosaicPanel(ctx)
+        self.assembly_panel = AssemblyPanel(ctx)
         self.docks = {}
         self._dock("Camera", self.camera_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
         self._dock("Mount", self.mount_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
@@ -222,6 +226,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabifyDockWidget(self.docks["Sequence"], self.docks["Stack"])
         self._dock("Mosaic", self.mosaic_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
         self.tabifyDockWidget(self.docks["Sequence"], self.docks["Mosaic"])
+        self._dock("Mosaic assembly", self.assembly_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
+        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Mosaic assembly"])
         self.docks["Sequence"].raise_()
 
         self.pix_label = QtWidgets.QLabel()
@@ -318,6 +324,9 @@ class MainWindow(QtWidgets.QMainWindow):
         mo = t.addAction("Plan a mosaic...")
         mo.setToolTip("lay out and shoot a panel mosaic (Mosaic panel)")
         mo.triggered.connect(self.show_mosaic_panel)
+        self.assemble_action = t.addAction("Assemble mosaic...")
+        self.assemble_action.setToolTip("reproject, match and blend panel stacks into one image (Mosaic assembly panel)")
+        self.assemble_action.triggered.connect(self.show_assembly_panel)
         rs = t.addAction("Rescan sessions")
         rs.setToolTip("re-read the storage folder into the Sessions panel")
         rs.triggered.connect(self.sessions_panel.rescan)
@@ -333,13 +342,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.calibration_panel.refresh()          # status colours come from ctx.colors
         self.sessions_panel.apply_theme()
         self.mosaic_panel.apply_theme()
+        self.assembly_panel.apply_theme()         # the footprint map takes ctx.colors
         self.settings.setValue("night", on)
 
     def reset_layout(self):
         L, R, B = (QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, QtCore.Qt.DockWidgetArea.RightDockWidgetArea,
                    QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
-        areas = {"Camera": L, "Mount": L, "Sequence": R, "Calibration": R, "Sessions": R, "Stack": R, "Mosaic": R,
-                 "Log": B}
+        areas = {"Camera": L, "Mount": L, "Sequence": R, "Calibration": R, "Sessions": R, "Stack": R,
+                 "Mosaic": R, "Mosaic assembly": R, "Log": B}
         for title, d in self.docks.items():
             d.setFloating(False)
             d.show()
@@ -363,6 +373,11 @@ class MainWindow(QtWidgets.QMainWindow):
         d.show()
         d.raise_()
 
+    def show_assembly_panel(self):
+        d = self.docks["Mosaic assembly"]
+        d.show()
+        d.raise_()
+
     def edit_profile(self):
         if ProfileDialog(self.ctx.profile, self, solved=self.ctx.pointing.last).exec():
             self.ctx.bus.log("equipment and site profile saved")
@@ -380,6 +395,10 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as e:
             self.ctx.error(f"cannot open {path}: {e}")
             return
+        if img.dtype.kind == "f" and not np.isfinite(img).all():
+            # stacks and mosaics mark uncovered pixels NaN; automatic levels need finite data
+            finite = np.isfinite(img)
+            img = np.where(finite, img, np.percentile(img[finite], 0.1) if finite.any() else 0).astype(img.dtype)
         self.viewer.clear_solution()
         try:
             self._opened_binning = max(1, int(hdr.get("XBINNING", 1)))
@@ -480,6 +499,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.ctx.live_calibration.close()
             self.ctx.stacker.cancel()
             self.ctx.stacker.wait(30)
+            self.ctx.assembler.cancel()
+            self.ctx.assembler.wait(30)
             self.ctx.live_stacker.close()
         finally:
             self.ctx.library.close()
