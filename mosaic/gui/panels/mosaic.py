@@ -449,6 +449,8 @@ class MosaicPanel(QtWidgets.QWidget):
 
     # --- plan from the controls -------------------------------------------------------------------
     def _centre(self):
+        if not self.ra_in.text().strip() or not self.dec_in.text().strip():
+            raise ValueError("find an object or enter the centre")
         ra = parse_sexagesimal(self.ra_in.text())
         dec = parse_sexagesimal(self.dec_in.text())
         if any(ch in self.ra_in.text().strip() for ch in ": hms"):
