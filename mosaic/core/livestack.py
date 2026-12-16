@@ -15,7 +15,7 @@ cannot be read or registered, have another size than the reference, or their med
 above `max_hfr_ratio` x the reference's.
 
 Events: `stack.live` (image, frames_used, frames_rejected, rejected, last, reference, pending,
-total_exposure_s) after every frame, `stack.live_state` (enabled, frames_used) on enable,
+total_exposure_s, binning) after every frame, `stack.live_state` (enabled, frames_used) on enable,
 disable and reset.
 """
 from __future__ import annotations
@@ -204,6 +204,8 @@ class LiveStacker:
                 exp = float(hdr.get("EXPTIME", 0.0) or 0.0)
                 if self._ref is None:
                     self._start(path, data, stars, rec)
+                    if self._ref is not None:
+                        self._ref["binning"] = _binning(hdr)
                 else:
                     self._add(data, stars, rec)
                 if rec["accepted"]:
@@ -219,7 +221,8 @@ class LiveStacker:
             data = dict(image=image, frames_used=self.frames_used, frames_rejected=self.n_rejected,
                         rejected=list(self.rejected), last=dict(rec),
                         reference=self._ref["path"] if self._ref else None, pending=self._pending(),
-                        total_exposure_s=self.total_exposure_s)
+                        total_exposure_s=self.total_exposure_s,
+                        binning=self._ref.get("binning") if self._ref else None)
         if not rec["accepted"]:
             self.bus.log(f"live stack: {Path(path).name} left out: {rec['reason']}", "warning")
         self.bus.emit("stack.live", **data)
@@ -301,3 +304,11 @@ class LiveStacker:
         delta -= step                                      # x - mean_new
         m2 += wu * (x - mean + step) * delta               # w * (x - mean_old) * (x - mean_new)
         return rejected
+
+
+def _binning(hdr):
+    """XBINNING of a frame header, or None if it has none."""
+    try:
+        return max(1, int(hdr["XBINNING"]))
+    except (KeyError, TypeError, ValueError):
+        return None

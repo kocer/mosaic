@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import threading
 import time
@@ -10,6 +11,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .storage import FRAME_TYPES
+
+_RUN_IDS = itertools.count(1)        # camera owner tokens are unique in the process
 
 
 @dataclass
@@ -92,11 +95,21 @@ class Sequence:
         return cls.from_json(Path(path).read_text())
 
 
+class SequenceBusy(RuntimeError):
+    """The sequencer is running something, or its run belongs to another controller."""
+
+
 class Sequencer:
     """Runs a Sequence on a CameraDevice, saving each frame through Storage.
 
     States: idle -> running <-> paused -> (stopping) -> idle. Pause takes effect between frames;
-    abort interrupts the current exposure.
+    abort interrupts the current exposure; stop ends the run after the current frame.
+
+    `start` is atomic: of two concurrent calls exactly one succeeds. Each run holds the camera
+    under its own owner token ("sequence:<n>"), so a run that ends can never release the camera
+    for another. A run started with a `controller` (MosaicRunner passes "mosaic") can only be
+    paused, resumed, stopped or aborted by a caller naming the same controller; anyone else gets
+    SequenceBusy.
     """
     OWNER = "sequence"
 
@@ -104,44 +117,81 @@ class Sequencer:
         self.bus, self.device, self.storage = bus, device, storage
         self.state = "idle"
         self.sequence = None
+        self.controller = None              # who may pause/stop/abort the current run (None: anyone)
+        self.owner = None                   # the camera owner token of the current run
         self._thread = None
+        self._start_lock = threading.Lock()
         self._abort = threading.Event()
+        self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
 
-    def _set_state(self, state):
+    def _set_state(self, state, sequence=None):
         self.state = state
-        self.bus.emit("sequence.state", state=state, sequence=self.sequence)
+        self.bus.emit("sequence.state", state=state, sequence=sequence if sequence is not None else self.sequence)
 
-    def start(self, sequence: Sequence):
-        if self._thread is not None:
-            raise RuntimeError("a sequence is already running")
-        sequence.validate()
-        self.device.acquire(self.OWNER)       # stops live view if it was running
-        self.sequence = sequence
-        self._abort.clear()
-        self._resume.set()
-        self._set_state("running")
-        self._thread = threading.Thread(target=self._run, name="mosaic-sequence", daemon=True)
-        self._thread.start()
+    def start(self, sequence: Sequence, controller=None):
+        """Validate and start `sequence` on a worker thread. Raises SequenceBusy if a run is in
+        progress, CameraBusy if the camera is held by someone else, ValueError for a bad sequence."""
+        with self._start_lock:
+            if self._thread is not None:
+                raise SequenceBusy("a sequence is already running")
+            sequence.validate()
+            token = f"{self.OWNER}:{next(_RUN_IDS)}"
+            self.device.acquire(token)       # stops live view if it was running
+            self.sequence, self.controller, self.owner = sequence, controller, token
+            self._abort.clear()
+            self._stop.clear()
+            self._resume.set()
+            self._thread = threading.Thread(target=self._run, args=(sequence, token), name="mosaic-sequence",
+                                            daemon=True)
+            self._set_state("running")
+            self._thread.start()
+        return token
 
-    def pause(self):
-        if self.state == "running":
+    def _check_controller(self, controller):
+        if self.controller is not None and controller != self.controller:
+            raise SequenceBusy(f"this sequence is run by the {self.controller}; use its controls")
+
+    # pause/resume/stop/abort hold the start lock: they act on the run in progress, never on one
+    # that has just ended (whose "idle" they would overwrite) or on the next one
+    def pause(self, controller=None):
+        with self._start_lock:
+            if self._thread is None or self.state != "running":
+                return
+            self._check_controller(controller)
             self._resume.clear()
             self._set_state("paused")
 
-    def resume(self):
-        if self.state == "paused":
+    def resume(self, controller=None):
+        with self._start_lock:
+            if self._thread is None or self.state != "paused":
+                return
+            self._check_controller(controller)
             self._resume.set()
             self._set_state("running")
 
-    def abort(self):
-        if self._thread is None:
-            return
-        self._abort.set()
-        self._resume.set()
-        self._set_state("stopping")
-        self.device.abort()
+    def stop(self, controller=None):
+        """End the run once the current frame is saved (a paused run ends at once)."""
+        with self._start_lock:
+            if self._thread is None:
+                return
+            self._check_controller(controller)
+            self._stop.set()
+            self._resume.set()
+            self._set_state("stopping")
+
+    def abort(self, controller=None):
+        """Interrupt the exposure and end the run (frames already saved stay)."""
+        with self._start_lock:
+            if self._thread is None:
+                return
+            self._check_controller(controller)
+            self._abort.set()
+            self._resume.set()
+            self._set_state("stopping")
+            owner = self.owner
+        self.device.abort(owner)
 
     def wait(self, timeout=None):
         t = self._thread
@@ -149,11 +199,10 @@ class Sequencer:
             t.join(timeout)
         return self._thread is None
 
-    def _run(self):
-        seq = self.sequence
+    def _run(self, seq, token):
         steps = [s for s in seq.steps if s.enabled]
         total, done = seq.frames_total, 0
-        completed, message = False, ""
+        completed, message, error = False, "", None
         t_start = time.monotonic()
         try:
             for si, step in enumerate(steps):
@@ -161,35 +210,45 @@ class Sequencer:
                 settings = step.camera_settings()
                 for fi in range(step.count):
                     self._resume.wait()
-                    if self._abort.is_set():
+                    if self._abort.is_set() or self._stop.is_set():
                         raise InterruptedError
                     if fi > 0 and step.delay_s:
                         if self._abort.wait(step.delay_s):
                             raise InterruptedError
-                    frame = self.device.expose(self.OWNER, **(settings if fi == 0 else {}))
+                    frame = self.device.expose(token, **(settings if fi == 0 else {}))
                     image = frame.array()
                     path = self.storage.save(frame, image, step.frame_type, target, extra=seq.headers or None)
                     done += 1
                     stats = {"min": int(image.min()), "max": int(image.max()), "mean": float(image.mean()),
                              "median": float(_median_sample(image))}
                     self.bus.emit("camera.frame", frame=frame, image=image, source="sequence")
-                    self.bus.emit("sequence.saved", path=str(path), frame_type=step.frame_type, stats=stats)
+                    self.bus.emit("sequence.saved", path=str(path), frame_type=step.frame_type, stats=stats,
+                                  sequence=seq)
                     elapsed = time.monotonic() - t_start
                     self.bus.emit("sequence.progress", step_index=si, frame_index=fi, step_count=len(steps),
                                   frames_done=done, frames_total=total,
                                   eta_s=elapsed / done * (total - done))
             completed, message = True, f"sequence finished: {done} frames"
         except Exception as e:
-            if isinstance(e, InterruptedError) or self._abort.is_set():   # abort interrupts the exposure
-                message = f"sequence aborted after {done} of {total} frames"
+            if isinstance(e, InterruptedError) or self._abort.is_set() or self._stop.is_set():
+                # abort interrupts the exposure
+                how = "aborted" if self._abort.is_set() or not self._stop.is_set() else "stopped"
+                message = f"sequence {how} after {done} of {total} frames"
             else:
+                error = e
                 message = f"sequence failed after {done} of {total} frames: {type(e).__name__}: {e}"
         finally:
-            self.device.release(self.OWNER)
-            self._thread = None
-            self.bus.log(message, "info" if completed or self._abort.is_set() else "error")
-            self.bus.emit("sequence.finished", completed=completed, message=message)
-            self._set_state("idle")
+            aborted = not completed and error is None
+            self.device.release(token)
+            with self._start_lock:
+                self._thread = None
+                self.controller = self.owner = None
+                # "idle" under the lock and before "finished": the next run's "running" (a start
+                # waits for this lock; the mosaic starts on `sequence.finished`) comes after it
+                self._set_state("idle", seq)
+            self.bus.log(message, "info" if completed or aborted else "error")
+            self.bus.emit("sequence.finished", completed=completed, aborted=aborted, message=message, error=error,
+                          sequence=seq)
 
 
 def _median_sample(image):

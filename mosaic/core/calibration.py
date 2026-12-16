@@ -823,29 +823,36 @@ def auto_inputs(library: Library, kind, paths, subtract=None):
     return None, None, [f"no matching master to subtract from the {kind.lower()} frames"]
 
 
-def _peak_rss_mb(resource):
-    """Peak RSS of this process. Linux: VmHWM, which starts afresh at exec; ru_maxrss would carry
-    over the parent's peak into a spawned worker (it survives fork + exec)."""
+def _peak_rss_mb():
+    """Peak RSS of this process, or None where it cannot be read. Linux: VmHWM, which starts
+    afresh at exec; ru_maxrss would carry over the parent's peak into a spawned worker (it
+    survives fork + exec). `resource` is POSIX-only (Windows has none): imported here, guarded."""
     try:
         with open("/proc/self/status") as f:
             return int(next(ln for ln in f if ln.startswith("VmHWM")).split()[1]) / 1024
     except (OSError, StopIteration, ValueError):
-        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+        pass
+    try:
+        import resource
+    except ImportError:
+        return None
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
 
 
 def _build_entry(kind, paths, out_path, options, bias, dark, q, cancel_event, measure=False):
     """Worker entry: progress and the result go through `q`. With `measure` (own process only),
     the record gets the worker's peak RSS and peak numpy/Python allocations (tracemalloc)."""
-    import resource
-    import tracemalloc
-    if measure:
-        tracemalloc.start()
-    try:
+    try:                       # everything: a worker that dies before reporting looks like a crash
+        import tracemalloc
+        if measure:
+            tracemalloc.start()
         rec = build_master(kind, paths, out_path, options, bias, dark,
                            progress=lambda f, m: q.put(("progress", f, m)), cancelled=cancel_event.is_set)
         if measure:
             rec["peak_traced_mb"] = round(tracemalloc.get_traced_memory()[1] / 2**20, 1)
-            rec["peak_rss_mb"] = round(_peak_rss_mb(resource), 1)
+            rss = _peak_rss_mb()
+            if rss is not None:
+                rec["peak_rss_mb"] = round(rss, 1)
         q.put(("done", rec, None))
     except Cancelled:
         q.put(("cancelled", None, None))
@@ -866,6 +873,7 @@ class MasterBuilder:
         self._thread = None
         self._cancel = None
         self._proc = None
+        self._helper = None             # the build thread when use_process is False
 
     @property
     def busy(self):
@@ -919,18 +927,22 @@ class MasterBuilder:
                 self._proc = proc              # only a started process is joined below
             else:
                 q = _queue.Queue()
-                threading.Thread(target=_build_entry, args=(kind, paths, out, opt, bias, dark, q, self._cancel),
-                                 daemon=True).start()
+                self._helper = threading.Thread(target=_build_entry, args=(kind, paths, out, opt, bias, dark, q,
+                                                                           self._cancel), daemon=True)
+                self._helper.start()
             while True:
                 try:
                     what, a, b = q.get(timeout=0.5)
                 except _queue.Empty:
-                    if self._proc is None or self._proc.is_alive():
+                    worker = self._proc if self._proc is not None else self._helper
+                    if worker is None or worker.is_alive():
                         continue
                     try:                       # it may have sent its result just before exiting
                         what, a, b = q.get(timeout=1.0)
                     except _queue.Empty:
-                        what, a, b = "failed", None, f"worker process died (exit code {self._proc.exitcode})"
+                        what, a, b = "failed", None, (f"worker process died (exit code {self._proc.exitcode})"
+                                                      if self._proc is not None else
+                                                      "worker thread died without reporting")
                 if what == "progress":
                     self.bus.emit("calibration.progress", fraction=a, message=b)
                     continue
@@ -964,6 +976,7 @@ class MasterBuilder:
                     except OSError:
                         pass
             self._cancel = None
+            self._helper = None
             self._thread = None
             self.bus.log(msg, {"done": "info", "cancelled": "warning"}.get(state, "error"))
             self.bus.emit("calibration.build", state=state, kind=kind, message=msg, record=rec)

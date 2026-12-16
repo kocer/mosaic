@@ -1,4 +1,6 @@
-"""Sequence panel: steps table, run/pause/abort, progress."""
+"""Sequence panel: steps table, run/pause/abort, progress. While a mosaic runs, its sequences
+belong to the Mosaic panel: Start, Pause and Abort here are disabled (and the Sequencer would
+refuse them)."""
 from __future__ import annotations
 
 from PyQt6 import QtCore, QtWidgets
@@ -50,7 +52,7 @@ class SequencePanel(QtWidgets.QWidget):
         self.pause_btn = QtWidgets.QPushButton("Pause")
         self.pause_btn.clicked.connect(self.pause_resume)
         self.abort_btn = QtWidgets.QPushButton("Abort")
-        self.abort_btn.clicked.connect(self.ctx.sequencer.abort)
+        self.abort_btn.clicked.connect(self.abort)
         self.progress = QtWidgets.QProgressBar()
         self.info = QtWidgets.QLabel("idle")
         self.last = QtWidgets.QLabel("")
@@ -77,6 +79,8 @@ class SequencePanel(QtWidgets.QWidget):
         lay.addWidget(self.progress)
         lay.addWidget(self.info)
         lay.addWidget(self.last)
+        self._mosaic = False                    # a mosaic runs (mosaic.state)
+        self._owner = ctx.device.owner          # camera owner (camera.owner)
         ctx.bridge.event.connect(self.on_event)
         self._set_running(False)
         self.add_step(Step("LIGHT", count=20, exposure_s=10, gain=30))
@@ -184,13 +188,25 @@ class SequencePanel(QtWidgets.QWidget):
 
     def pause_resume(self):
         sq = self.ctx.sequencer
-        sq.resume() if sq.state == "paused" else sq.pause()
+        try:
+            sq.resume() if sq.state == "paused" else sq.pause()
+        except Exception as e:     # noqa: BLE001 - SequenceBusy: the mosaic's sequence
+            self.ctx.error(str(e))
+
+    def abort(self):
+        try:
+            self.ctx.sequencer.abort()
+        except Exception as e:     # noqa: BLE001 - SequenceBusy: the mosaic's sequence
+            self.ctx.error(str(e))
 
     def _set_running(self, running, state="idle"):
-        self.run_btn.setEnabled(not running and self.ctx.device.connected)
-        self.pause_btn.setEnabled(running and state in ("running", "paused"))
+        sq = self.ctx.sequencer
+        mine = not self._mosaic and sq.controller is None        # not the mosaic's sequence
+        free = self._owner in (None, self.ctx.device.LIVE)       # Pointing may hold the camera
+        self.run_btn.setEnabled(not running and self.ctx.device.connected and free and not self._mosaic)
+        self.pause_btn.setEnabled(running and state in ("running", "paused") and mine)
         self.pause_btn.setText("Resume" if state == "paused" else "Pause")
-        self.abort_btn.setEnabled(running)
+        self.abort_btn.setEnabled(running and mine)
         self.table.setEnabled(not running)
         self.target.setEnabled(not running)
 
@@ -199,7 +215,13 @@ class SequencePanel(QtWidgets.QWidget):
             self._set_running(data["state"] != "idle", data["state"])
             if data["state"] != "idle":
                 self.info.setText(data["state"])
-        elif topic in ("camera.connected", "camera.disconnected"):
+        elif topic in ("camera.connected", "camera.disconnected", "camera.owner", "mosaic.state"):
+            if topic == "camera.owner":
+                self._owner = data["owner"]
+            elif topic == "camera.disconnected":
+                self._owner = None
+            elif topic == "mosaic.state":
+                self._mosaic = data["state"] != "idle"
             self._set_running(self.ctx.sequencer.state != "idle", self.ctx.sequencer.state)
         elif topic == "sequence.progress":
             self.progress.setMaximum(data["frames_total"])

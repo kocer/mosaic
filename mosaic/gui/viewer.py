@@ -79,6 +79,7 @@ class Viewer(QtWidgets.QWidget):
         self._pending = None
         self._image = None
         self._frame = None
+        self._binning = None
         self._analysing = False
         self._fitted_shape = None
 
@@ -125,9 +126,10 @@ class Viewer(QtWidgets.QWidget):
         self.set_night(False)
 
     # --- public ------------------------------------------------------------------------------
-    def show_frame(self, image, frame=None):
-        """Thread-agnostic entry point (call on the GUI thread): the newest image wins."""
-        self._pending = (image, frame)
+    def show_frame(self, image, frame=None, binning=None):
+        """Thread-agnostic entry point (call on the GUI thread): the newest image wins. `binning`:
+        the image's binning when there is no Frame (a file's XBINNING, a stack's); None: unknown."""
+        self._pending = (image, frame, binning)
 
     def set_stretch(self, name):
         self.stretch = name
@@ -240,6 +242,11 @@ class Viewer(QtWidgets.QWidget):
         """The qhy178 Frame of the image on screen, or None (e.g. an opened file)."""
         return self._frame
 
+    @property
+    def binning(self):
+        """Binning of the image on screen: its Frame's, else the one it was shown with (None: unknown)."""
+        return self._frame.settings.bin if self._frame is not None else self._binning
+
     # --- drawing -----------------------------------------------------------------------------
     def _apply_lut(self):
         if self.stretch == "Auto STF":
@@ -273,10 +280,10 @@ class Viewer(QtWidgets.QWidget):
     def _draw_pending(self):
         if self._pending is None:
             return
-        image, frame = self._pending
+        image, frame, binning = self._pending
         self._pending = None
         first = self._image is None or self._image.shape != image.shape
-        self._image, self._frame = image, frame
+        self._image, self._frame, self._binning = image, frame, binning
         if self.stretch == "Manual" and not first:
             self.img.setImage(image, autoLevels=False)
         else:

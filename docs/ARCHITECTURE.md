@@ -33,11 +33,12 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `camera.settings` | `settings` (qhy178.Settings) | CameraDevice |
 | `camera.frame` | `frame` (qhy178.Frame), `image` (ndarray), `source` ("live", "sequence" or "pointing") | CameraDevice / Sequencer / Pointing |
 | `camera.error` | `message` | CameraDevice |
+| `camera.owner` | `owner` (token str or None: "live", "pointing", "sequence:<n>"), `previous` (str or None); every change of the camera's owner | CameraDevice |
 | `live.state` | `running` (bool) | CameraDevice |
 | `sequence.state` | `state` ("idle", "running", "paused", "stopping"), `sequence` | Sequencer |
 | `sequence.progress` | `step_index`, `frame_index`, `step_count`, `frames_done`, `frames_total`, `eta_s` | Sequencer |
-| `sequence.saved` | `path`, `frame_type`, `stats` (dict) | Sequencer |
-| `sequence.finished` | `completed` (bool), `message` | Sequencer |
+| `sequence.saved` | `path`, `frame_type`, `stats` (dict), `sequence` (the Sequence being run) | Sequencer |
+| `sequence.finished` | `completed` (bool), `aborted` (bool: aborted or stopped on request), `message`, `error` (the exception that failed the run, or None), `sequence` | Sequencer (after `sequence.state` "idle") |
 | `calibration.step_ready` | `kind` (BIAS/DARK/DARKFLAT/FLAT), `paths`, `step_index`, `complete` (bool) | StepTracker |
 | `calibration.build` | `state` ("running", "done", "failed", "cancelled"), `kind`, `message`, `record` (dict or None) | MasterBuilder |
 | `calibration.progress` | `fraction` (0..1), `message` | MasterBuilder |
@@ -54,13 +55,13 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `mount.error` | `message` | MountDevice |
 | `pointing.state` | `busy` (bool), `operation` ("solve", "sync", "center") | Pointing |
 | `pointing.progress` | `operation`, `iteration`, `max_iterations` (None outside centring), `stage` ("slewing", "settling", "exposing", "solving", "solved", "syncing"), `target_ra`, `target_dec`, `residual_arcsec`, `rotation_deg` (None until solved), `exposure_s` | Pointing |
-| `pointing.solved` | `solved` (pointing.Solved), `solution` (solver.Solution), `ra`, `dec` (J2000 of the sensor centre), `rotation_deg`, `flipped`, `scale_arcsec`, `binning`, `source` ("camera" or "image"), `mount_offset_arcsec` (None without a mount), `image` | Pointing |
+| `pointing.solved` | `solved` (pointing.Solved), `solution` (solver.Solution), `ra`, `dec` (J2000 of the sensor centre), `rotation_deg`, `flipped`, `scale_arcsec`, `binning` (None: an image of unknown binning), `source` ("camera" or "image"), `mount_offset_arcsec` (None without a mount), `image` | Pointing |
 | `pointing.solve_failed` | `message`, `exposure_s`, `retry_exposure_s` (None: no retry left), `attempt` | Pointing |
 | `pointing.synced` | `ra`, `dec`, `correction_arcsec` (how far the mount was off), `rotation_deg` | Pointing |
 | `pointing.finished` | `operation`, `success`, `aborted` (bool), `message`, `iterations`, `residual_arcsec`, `solved`, `rotation_deg` | Pointing |
 | `stack.state` | `state` ("running", "done", "failed", "cancelled"), `message`, `record` (dict or None), `image` (float32 stack or None) | StackRunner |
 | `stack.progress` | `fraction` (0..1), `message` | StackRunner |
-| `stack.live` | `image` (float32 running mean, or None before a reference), `frames_used`, `frames_rejected`, `rejected` (list of {`path`, `reason`}, newest last), `last` (dict: `path`, `accepted`, `reason`, `registration`, `ms`, ...), `reference` (path or None), `pending`, `total_exposure_s` | LiveStacker (after every frame) |
+| `stack.live` | `image` (float32 running mean, or None before a reference), `frames_used`, `frames_rejected`, `rejected` (list of {`path`, `reason`}, newest last), `last` (dict: `path`, `accepted`, `reason`, `registration`, `ms`, ...), `reference` (path or None), `pending`, `total_exposure_s`, `binning` (of the reference frame, or None) | LiveStacker (after every frame) |
 | `stack.live_state` | `enabled` (bool), `frames_used` | LiveStacker (enable, disable, reset) |
 | `mosaic.state` | `state` ("idle", "running", "paused", "stopping"), `plan` (MosaicPlan or None), `panel` (id or None) | MosaicRunner |
 | `mosaic.panel` | `panel` (id, "P12"), `state` ("centring", "capturing", "done", "failed", "skipped", "planned"), `frames_done`, `frames_total` (LIGHT frames per panel), `attempt` (centring attempt or None), `message`, `solved` (dict: ra, dec, rotation_deg, residual_arcsec, ... or None) | MosaicRunner (state changes and every saved frame) |
@@ -78,14 +79,28 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   site latitude/longitude, storage root, file-name template), persisted as JSON in the user
   config directory.
 * `core/camera.py`: `CameraDevice`, the single owner of the `qhy178.QHY178` instance. It
-  arbitrates between live view and the sequencer (one owner of the stream at a time), applies
-  settings and publishes frames.
+  arbitrates between live view, the sequencer and Pointing (one owner of the stream at a time,
+  published as `camera.owner`), applies settings and publishes frames. Ownership is enforced:
+  `expose` and `abort(owner)` act only for the owner; `set` and `disconnect` are refused
+  (`CameraBusy`) while an owner other than the caller or live view holds the camera
+  (`disconnect(force=True)` on shutdown); nobody can acquire the camera while a disconnect is
+  under way. An `abort(owner)` is never lost to timing: it stays pending until the owner
+  releases the camera (its next `expose` raises `StreamError("aborted")` at once) and a snap
+  in flight is aborted again until it gives up (the driver only interrupts a snap that is
+  already waiting for its frame).
 * `core/storage.py`: observing-night folders, file-name templates, FITS headers (standard keys
   used by Siril/PixInsight/ASTAP: `IMAGETYP`, `OBJECT`, `EXPTIME`, `GAIN`, `OFFSET`,
-  `XBINNING`, `FOCALLEN`, `APTDIA`, `XPIXSZ`, `SITELAT`, `SITELONG`, `DATE-OBS`, ...).
+  `XBINNING`, `FOCALLEN`, `APTDIA`, `XPIXSZ`, `SITELAT`, `SITELONG`, `DATE-OBS`, ...). File
+  names stay within 64 characters and always differ per frame: a long target is shortened in
+  the middle (its end, e.g. a mosaic panel id, stays), a name that would still be too long, or
+  a template without `{seq}`, ends in `_<seq>`; `next_path` gives up (`OSError`) after 100000
+  names in use.
 * `core/sequence.py`: `Sequence` (a list of `Step`s: frame type, count, exposure, gain, offset,
   bits, bin, ROI, target; optional extra FITS `headers` for every frame) and `Sequencer` (worker thread; pause, resume, abort; progress and
-  ETA; one FITS per frame).
+  ETA; one FITS per frame). `start` is atomic and every run holds the camera under its own token
+  ("sequence:<n>", unique in the process; pause, resume, stop and abort act only on the run in
+  progress); a run started with a `controller` (the mosaic: "mosaic") refuses pause, stop
+  and abort from anyone else (`SequenceBusy`).
 * `core/calibration.py`: master bias/dark/dark-flat/flat building (per-pixel iterative
   kappa-sigma mean or median, in row strips so memory does not grow with the frame count;
   darks optionally bias-subtracted, flats bias- or dark-flat-subtracted and normalised), input
@@ -137,8 +152,10 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   the telescope REALLY points (`true_radec()`): its pointing model is off by a configurable fixed
   error (axis index errors in RA and Dec), each goto adds normal noise, and tracking drifts by
   arcsec/min after a slew; a sync makes the mount's model agree with the sky at that point.
-* `core/solver.py`: plate solving with a local astrometry.net (`solve-field` in its own process;
-  scale and position hints, cancel, timeout) and the `Solution` (centre, scale, rotation, parity
+* `core/solver.py`: plate solving with a local astrometry.net (`solve-field` in its own process
+  group: a new session on POSIX, `CREATE_NEW_PROCESS_GROUP` on Windows; cancel and timeout end
+  the whole tree, astrometry-engine included: `killpg` SIGTERM then SIGKILL, or `taskkill /T /F`;
+  scale and position hints; `SolverUnavailable` when solve-field or the index files are missing) and the `Solution` (centre, scale, rotation, parity
   from the WCS).
 * `core/skysim.py`: `SkySimTransport`, a `qhy178.sim.SimTransport` whose star field is the
   catalogue sky at the simulated mount's true pointing (precessed from JNow to J2000) through an
@@ -173,9 +190,15 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   and FITS keywords `MOSPLAN`, `MOSPANEL`, `MOSROW`, `MOSCOL`, `MOSNROW`, `MOSNCOL`, `MOSOVLAP`,
   `MOSPRA`/`MOSPDEC` (planned panel centre), `MOSCRA`/`MOSCDEC` (mosaic centre), `MOSROT`, `MOSFP`
   (layout fingerprint), `MOSCRES` (centring residual), `MOSOBJ`. `Sequence.headers` carries them
-  to `Storage.save`. Progress (`<plan>.progress.json`, written after every frame) makes a run
-  resumable: a restart re-centres a partly shot panel and takes only its missing frames. Pause,
-  abort, skip (the current or any panel) and redo. The camera's ROI/binning from the start of
+  to `Storage.save`; stacks keep them (and the reference frame's WCS, if it has one), and
+  assembly uses `MOSPRA`/`MOSPDEC` as the position hint for solving a panel. Progress (`<plan>.progress.json`, written after every frame) makes a run
+  resumable: a restart re-centres a partly shot panel and takes only its missing frames. Pause
+  (a paused panel is centred again on resume), abort, skip (the current or any panel; checked
+  under the runner's lock up to the start of the sequence, and a centring gets the runner's cancel
+  event before it begins), redo, and "retry failed" (failed panels back to planned, frames kept).
+  Failures that are not a panel's (camera or mount not connected, `SolverUnavailable`, USB
+  `StreamError`/`OSError`, camera or Pointing held by someone else, `max_consecutive_failures`
+  (3) panels failing in a row) stop the run and leave the panels planned. The camera's ROI/binning from the start of
   the run is put back before each centring (the sequence may use a small ROI) and at the end.
 * `core/assembly.py`: assembling panel images (typically stacks) into one mosaic. Each panel's
   WCS comes from its header or, when it has none, from plate solving (hints from the panels
@@ -226,9 +249,12 @@ thread, cached), the panels numbered in shooting order and coloured by state fro
 (planned dim, current accent, done ok, failed error, skipped border; done panels drawn where they
 were solved), the mount position and the last solved field. Controls: catalogue search, centre
 (or the mount position), rows/cols, overlap, camera rotation ("Use last solution"), mosaic
-rotation, panel field (profile + the Sequence panel's ROI/bin, or the last plate solution), fit to
-object, start corner, estimate, visibility, save/load, and run/pause/abort/skip/redo/reset with a
-per-panel table and overall progress. The Sequence panel's LIGHT steps are the template shot at
+rotation, panel field (profile + the Sequence panel's ROI/bin, or the last plate solution of a
+camera frame, frozen once the plan is saved or run), fit to object, start corner, estimate,
+visibility, save/load, and run/pause/abort/skip/redo/retry failed/reset with a per-panel table and
+overall progress. While a mosaic runs, the controls that would fight it are disabled: Sequence
+Start/Pause/Abort, the Mount panel (all but STOP), the Camera panel's settings, live view and
+Disconnect, and the toolbar Solve; the Camera and Sequence panels and the Mount panel's solve buttons also follow `camera.owner`. The Sequence panel's LIGHT steps are the template shot at
 every panel; plans are saved under `<storage root>/mosaics/` unless saved elsewhere.
 Phase 4 additions: the "Mosaic assembly" panel (Tools > Assemble mosaic...): panel files or a
 folder (stacking weight maps left out), each with its WCS status, a footprint map (pyqtgraph;

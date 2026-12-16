@@ -1,5 +1,7 @@
 """Mount panel: connect, position, goto/sync by coordinates, stop, time/site upload, and plate
-solving: solve & sync, centre on target (core.pointing.Pointing) with progress and abort."""
+solving: solve & sync, centre on target (core.pointing.Pointing) with progress and abort. While a
+mosaic runs it owns the mount and Pointing: everything but STOP is disabled (the Mosaic panel
+pauses or aborts the run)."""
 from __future__ import annotations
 
 import datetime as _dt
@@ -117,6 +119,8 @@ class MountPanel(QtWidgets.QWidget):
         self.solve_info = QtWidgets.QLabel("")
         self.solve_info.setWordWrap(True)
         self._camera_connected = ctx.device.connected
+        self._camera_owner = ctx.device.owner   # camera.owner: a sequence's camera cannot centre
+        self._mosaic = False                    # a mosaic runs (mosaic.state)
 
         conn = QtWidgets.QGroupBox("Connection")
         cl = QtWidgets.QGridLayout(conn)
@@ -169,15 +173,20 @@ class MountPanel(QtWidgets.QWidget):
 
     def _set_connected(self, on):
         self.connect_btn.setText("Disconnect" if on else "Connect")
-        self.connect_btn.setEnabled(True)
-        self.port.setEnabled(not on)
-        for w in (self.goto_btn, self.sync_btn, self.stop_btn, self.time_btn):
-            w.setEnabled(on)
+        self._update_mount_buttons()
         self._update_solve_buttons()
         if not on:
             for w in (self.pos_ra, self.pos_dec, self.pos_altaz):
                 w.setText("-")
             self.slewing.setText("")
+
+    def _update_mount_buttons(self):
+        on = self.mount.connected
+        self.connect_btn.setEnabled(not self._mosaic)
+        self.port.setEnabled(not on and not self._mosaic)
+        for w in (self.goto_btn, self.sync_btn, self.time_btn):
+            w.setEnabled(on and not self._mosaic)
+        self.stop_btn.setEnabled(on)            # always: it is the emergency stop
 
     def toggle_connect(self):
         self.connect_btn.setEnabled(False)
@@ -274,10 +283,11 @@ class MountPanel(QtWidgets.QWidget):
     # --- plate solving -------------------------------------------------------------------------
     def _update_solve_buttons(self):
         busy = self.pointing.busy
-        ready = self.mount.connected and self._camera_connected and not busy
+        camera_free = self._camera_owner in (None, self.ctx.device.LIVE)
+        ready = self.mount.connected and self._camera_connected and camera_free and not busy and not self._mosaic
         self.solve_sync_btn.setEnabled(ready)
         self.center_btn.setEnabled(ready)
-        self.abort_btn.setEnabled(busy)
+        self.abort_btn.setEnabled(busy and not self._mosaic)      # the mosaic's centring: Mosaic panel
         need = "" if self.mount.connected and self._camera_connected else "needs the mount and the camera connected"
         for w in (self.solve_sync_btn, self.center_btn):
             w.setStatusTip(need)
@@ -350,8 +360,19 @@ class MountPanel(QtWidgets.QWidget):
         if topic.startswith("pointing."):
             self._pointing_event(topic, data)
             return
+        if topic == "mosaic.state":
+            self._mosaic = data["state"] != "idle"
+            self._update_mount_buttons()
+            self._update_solve_buttons()
+            return
         if topic in ("camera.connected", "camera.disconnected"):
             self._camera_connected = topic == "camera.connected"
+            if not self._camera_connected:
+                self._camera_owner = None
+            self._update_solve_buttons()
+            return
+        if topic == "camera.owner":
+            self._camera_owner = data["owner"]
             self._update_solve_buttons()
             return
         if topic == "mount.connected":

@@ -306,7 +306,7 @@ class StackPanel(QtWidgets.QWidget):
 
     def show_result(self):
         if self.result is not None and self.ctx.window is not None:
-            self.ctx.window.viewer.show_frame(self.result[1])
+            self.ctx.window.viewer.show_frame(self.result[1], binning=(self.result[0] or {}).get("binning"))
 
     # --- events ------------------------------------------------------------------------------------
     def on_event(self, topic, data):
