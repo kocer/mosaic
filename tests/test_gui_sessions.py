@@ -64,7 +64,9 @@ def test_sessions_panel(window, tmp_path):
     hfr_col = [c for c in range(sp.proxy.columnCount())
                if sp.proxy.headerData(c, QtCore.Qt.Orientation.Horizontal) == "HFR"][0]
     assert all(float(sp.proxy.index(r, hfr_col).data()) > 0.5 for r in range(3))
-    assert len(sp._scatter[0][2].points()) == 3                  # HFR plotted over time
+    # HFR plotted over time: the library fills in metrics on the FrameInfo objects the model shows
+    # (so the wait above can end first); the plot follows on the panel's refresh timer
+    assert wait_for(lambda: len(sp._scatter[0][2].points()) == 3)
     tree_labels = []
     it = QtWidgets.QTreeWidgetItemIterator(sp.tree)
     while it.value():

@@ -1,4 +1,5 @@
-"""Camera panel: connect, settings, live view."""
+"""Camera panel: connect, settings, live view. Settings, live view and Disconnect are offered only
+while nobody but live view owns the camera (`camera.owner`) and no mosaic runs."""
 from __future__ import annotations
 
 from PyQt6 import QtCore, QtWidgets
@@ -99,6 +100,8 @@ class CameraPanel(QtWidgets.QWidget):
         lay.addWidget(self.live_btn)
         lay.addStretch()
 
+        self._owner = self.dev.owner            # camera owner (camera.owner events)
+        self._mosaic = False                    # a mosaic runs (mosaic.state)
         ctx.bridge.event.connect(self.on_event)
         self._set_connected(False)
 
@@ -117,21 +120,30 @@ class CameraPanel(QtWidgets.QWidget):
             self.live_btn.blockSignals(True)
             self.live_btn.setChecked(data["running"])
             self.live_btn.blockSignals(False)
-        elif topic == "sequence.state":
-            busy = data["state"] != "idle"
-            self.settings_box.setEnabled(self.dev.connected and not busy)
-            self.live_btn.setEnabled(self.dev.connected and not busy)
-            self.connect_btn.setEnabled(not busy)
+        elif topic == "camera.owner":
+            self._owner = data["owner"]
+            self._update_controls()
+        elif topic == "mosaic.state":
+            self._mosaic = data["state"] != "idle"
+            self._update_controls()
 
     def _set_connected(self, on):
         self.connect_btn.setText("Disconnect" if on else "Connect")
         self.connect_btn.setEnabled(True)
         self.sim.setEnabled(not on)
         self.sim_source.setEnabled(not on and self.sim.isChecked())
-        self.settings_box.setEnabled(on)
-        self.live_btn.setEnabled(on)
         if not on:
             self.live_btn.setChecked(False)
+            self._owner = None
+        self._update_controls()
+
+    def _update_controls(self):
+        """Another owner (a sequence, Pointing) or a running mosaic: hands off the camera."""
+        on = self.dev.connected
+        free = self._owner in (None, self.dev.LIVE) and not self._mosaic
+        self.settings_box.setEnabled(on and free)
+        self.live_btn.setEnabled(on and free)
+        self.connect_btn.setEnabled(free)
 
     def _show_settings(self, s):
         self._updating = True
@@ -152,7 +164,7 @@ class CameraPanel(QtWidgets.QWidget):
         if self.dev.connected:
             self.connect_btn.setEnabled(False)
             run_async(self.dev.disconnect, on_done=lambda _: None,
-                      on_error=lambda e: self.ctx.error(f"disconnect failed: {e}"))
+                      on_error=lambda e: (self.ctx.error(f"disconnect failed: {e}"), self._update_controls()))
             return
         self.connect_btn.setEnabled(False)
         self.status.setText("connecting... (loading firmware if needed)")

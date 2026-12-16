@@ -212,6 +212,10 @@ class MosaicPanel(QtWidgets.QWidget):
         self.plan = MosaicPlan()
         self.plan_path: Path | None = None
         self.progress: Progress | None = None
+        # the panel field (w, h, source) taken from a plate solution, frozen once the plan is saved
+        # or run: later solves (the run's own centrings, tomorrow's first solve, a solved stack)
+        # must not move the panels of a plan that has progress
+        self._solution_field = None
         self.object = None                      # catalog.DSO the plan is for
         self.current = None                     # (panel id, transient state) while running
         self.confirm = self._ask                # tests replace it
@@ -263,7 +267,7 @@ class MosaicPanel(QtWidgets.QWidget):
         self.camera_rot.setToolTip("position angle of the image +y axis, east of north (from a plate solution)")
         self.use_solution_btn = QtWidgets.QPushButton("Use last solution")
         self.use_solution_btn.setToolTip("camera rotation (and, with 'last plate solution', the panel field) "
-                                         "from the newest plate solution")
+                                         "from the newest plate solution of a camera frame")
         self.use_solution_btn.clicked.connect(self.use_last_solution)
         self.mosaic_rot_on = QtWidgets.QCheckBox("Mosaic rotation")
         self.mosaic_rot_on.setToolTip("lay the grid out at its own angle (rotate the camera to match)")
@@ -350,6 +354,9 @@ class MosaicPanel(QtWidgets.QWidget):
         self.redo_btn = QtWidgets.QPushButton("Redo")
         self.redo_btn.setToolTip("shoot the selected panel again")
         self.redo_btn.clicked.connect(self.redo)
+        self.retry_btn = QtWidgets.QPushButton("Retry failed")
+        self.retry_btn.setToolTip("put the failed panels back in the queue; the frames they have are kept")
+        self.retry_btn.clicked.connect(self.retry_failed)
         self.reset_btn = QtWidgets.QPushButton("Reset progress")
         self.reset_btn.clicked.connect(self.reset_progress)
         self.progress_bar = QtWidgets.QProgressBar()
@@ -419,7 +426,8 @@ class MosaicPanel(QtWidgets.QWidget):
         r.addWidget(QtWidgets.QLabel("Solve exp."), 0, 2)
         r.addWidget(self.solve_exposure, 0, 3)
         buttons = QtWidgets.QHBoxLayout()
-        for b in (self.run_btn, self.pause_btn, self.abort_btn, self.skip_btn, self.redo_btn, self.reset_btn):
+        for b in (self.run_btn, self.pause_btn, self.abort_btn, self.skip_btn, self.redo_btn, self.retry_btn,
+                  self.reset_btn):
             buttons.addWidget(b)
         r.addLayout(buttons, 1, 0, 1, 4)
         r.addWidget(self.progress_bar, 2, 0, 1, 4)
@@ -448,8 +456,8 @@ class MosaicPanel(QtWidgets.QWidget):
 
         self.apply_theme()
         ctx.bridge.event.connect(self.on_event)
-        if ctx.pointing.last is not None:
-            self.camera_rot.setValue(ctx.pointing.last.solution.rotation_deg % 360)
+        if ctx.pointing.last_camera is not None:
+            self.camera_rot.setValue(ctx.pointing.last_camera.solution.rotation_deg % 360)
         self._set_running(False)
         self.changed()
 
@@ -475,7 +483,10 @@ class MosaicPanel(QtWidgets.QWidget):
 
     def _panel_field(self, template):
         if self.fov_source.currentIndex() == 1:
-            last = self.ctx.pointing.last
+            if self._solution_field is not None:
+                w, h, src = self._solution_field
+                return w, h, src
+            last = self.ctx.pointing.last_camera     # not a solved file or stack: another field
             if last is None:
                 raise ValueError("no plate solution yet for the panel field")
             s = last.solution
@@ -689,12 +700,18 @@ class MosaicPanel(QtWidgets.QWidget):
         self.changed()
 
     def use_last_solution(self):
-        last = self.ctx.pointing.last
+        last = self.ctx.pointing.last_camera
         if last is None:
-            self.ctx.error("mosaic: nothing has been plate-solved yet")
+            self.ctx.error("mosaic: no camera frame has been plate-solved yet")
             return
         self.camera_rot.setValue(last.solution.rotation_deg % 360)
+        self._solution_field = None             # the user asks for the newest field explicitly
         self.changed()
+
+    def _freeze_field(self, plan):
+        """Keep the plan's panel field from now on if it came from a plate solution."""
+        self._solution_field = ((plan.panel_width_deg, plan.panel_height_deg, plan.fov_source)
+                                if plan.fov_source.startswith("plate solution") else None)
 
     def fit_to_object(self):
         o = self.object
@@ -755,12 +772,14 @@ class MosaicPanel(QtWidgets.QWidget):
             self.plan.set_template(t)
         self.plan.save(path)
         self.plan_path = Path(path)
+        self._freeze_field(self.plan)
         self._sync_progress()
         self.redraw_panels()
         self.ctx.bus.log(f"mosaic plan saved: {path}")
 
     def load_plan(self, path):
         plan = MosaicPlan.load(path)
+        self._freeze_field(plan)
         self._updating = True
         try:
             self.name.setText(plan.name)
@@ -865,6 +884,16 @@ class MosaicPanel(QtWidgets.QWidget):
             self.ctx.error(f"mosaic: {e}")
         self._after_edit()
 
+    def retry_failed(self):
+        self._ensure_loaded()
+        try:
+            pids = self.runner.retry_failed()
+        except Exception as e:     # noqa: BLE001
+            self.ctx.error(f"mosaic: {e}")
+            return
+        self.ctx.bus.log(f"mosaic: {', '.join(pids)} back in the queue" if pids else "mosaic: no failed panels")
+        self._after_edit()
+
     def reset_progress(self):
         if self.runner.running:
             return
@@ -926,8 +955,8 @@ class MosaicPanel(QtWidgets.QWidget):
             self.map.set_mount(data["ra"], data["dec"])
         elif topic == "pointing.solved":
             self._draw_solved()
-        elif topic == "pointing.finished" and self.fov_source.currentIndex() == 1:
-            self.changed()                      # the panel field follows the newest solution
+        elif topic == "pointing.finished" and self.fov_source.currentIndex() == 1 and self._solution_field is None:
+            self.changed()                      # the panel field follows the newest solution until saved
 
     def showEvent(self, e):
         """The panel field and the estimate follow the Sequence panel (a tab of the same dock area):

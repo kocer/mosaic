@@ -97,6 +97,74 @@ class SolveError(RuntimeError):
     pass
 
 
+class SolverUnavailable(SolveError):
+    """solve-field or the index files are missing: no image can be solved until that is fixed."""
+
+
+TIMEOUT_GRACE_S = 10.0          # solve-field's own cpulimit ends it; this is the backstop after it
+# Windows only (subprocess has it there): solve-field gets its own process group, so the whole tree
+# can be ended with `taskkill /T` without reaching this process
+CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+
+
+def _windows() -> bool:
+    """True on Windows (a function so that tests can emulate it)."""
+    return os.name == "nt"
+
+
+def popen_group_options(windows=None) -> dict:
+    """Popen arguments that put solve-field and the processes it starts (astrometry-engine) in a
+    group of their own: a new session (POSIX; its process group id is solve-field's pid) or a new
+    process group (Windows). `kill_process_tree` ends that group."""
+    windows = _windows() if windows is None else windows
+    return {"creationflags": CREATE_NEW_PROCESS_GROUP} if windows else {"start_new_session": True}
+
+
+def kill_process_tree(proc, windows=None, grace_s=2.0):
+    """End `proc` (started with `popen_group_options`) and every process it started. POSIX:
+    SIGTERM to the process group, SIGKILL to what is left after `grace_s`. Windows: `taskkill /T
+    /F` (the tree by parent pid), then `proc.kill()` if that did not end it."""
+    windows = _windows() if windows is None else windows
+    if windows:
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+    import signal
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)     # pgid == pid: start_new_session made it the leader
+    except (ProcessLookupError, PermissionError):
+        pass
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline and _group_alive(proc.pid):
+        proc.poll()                             # reap the leader; the group lives on while a child does
+        time.sleep(0.02)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.wait(5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
 class AstrometryNet:
     def __init__(self, index_dir=None, solve_field=None):
         self.index_dir = Path(index_dir or default_index_dir())
@@ -116,7 +184,7 @@ class AstrometryNet:
               downsample=2, timeout_s=60.0, cancel: threading.Event | None = None) -> Solution:
         """Solve an image (2-D array, or a FITS path). Raises SolveError if it cannot be solved."""
         if not self.available():
-            raise SolveError(self.why_unavailable())
+            raise SolverUnavailable(self.why_unavailable())
         from qhy178.io import write_fits
         t0 = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="mosaic-solve-") as tmp:
@@ -154,9 +222,9 @@ class AstrometryNet:
             # output goes to a file: a pipe that is only read at the end fills up (the index scan
             # alone prints ~2 lines per index file) and blocks solve-field forever
             with open(log_path, "w") as log_file:
-                proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True,
-                                        cwd=tmp)
-                deadline = time.monotonic() + timeout_s + 10
+                proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, cwd=tmp,
+                                        **popen_group_options())
+                deadline = time.monotonic() + timeout_s + TIMEOUT_GRACE_S
                 try:
                     while proc.poll() is None:
                         if cancel is not None and cancel.is_set():
@@ -165,9 +233,8 @@ class AstrometryNet:
                             raise SolveError(f"no solution within {timeout_s:.0f} s")
                         time.sleep(0.05)
                 finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait(5)
+                    if proc.poll() is None:     # cancelled or timed out: astrometry-engine too
+                        kill_process_tree(proc)
             log = log_path.read_text(errors="replace")
             if not (tmp / "solved").exists():
                 hint = "with hints" if ra is not None or scale_arcsec else "blind"

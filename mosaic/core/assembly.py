@@ -14,9 +14,10 @@ Steps (`assemble`):
    distance (px) to the nearest invalid pixel or the image edge (`cv2.distanceTransform`); "average"
    is 1 on valid data; either times the weight map divided by its median.
 3. Plate solving of panels without a WCS (`solver.AstrometryNet`, in this process: solve-field
-   is its own process). Hints: the scale and position of the panels known so far (else the
-   scale from FOCALLEN/XPIXSZ/XBINNING); a failed solve with hints is retried without the
-   position, then blind.
+   is its own process). Hints: the panel's planned centre (`MOSPRA`/`MOSPDEC`, written by the
+   mosaic capture and kept in stacks) when it has one, else the position of the panels known so
+   far; the scale of the panels known so far, else from FOCALLEN/XPIXSZ/XBINNING. A failed solve
+   with hints is retried without the position, then blind.
 4. Output frame: a TAN projection, never mirrored, centred on the mosaic (the centre of the
    bounding box of all panel outlines, found iteratively) or on the user's centre (the tangent
    point); scale: the user's, else the median panel scale; rotation (position angle of the image
@@ -976,11 +977,31 @@ def _scale_from_header(hdr):
     return 206.264806 * pix * binning / fl if fl > 0 and pix > 0 else None
 
 
+def _planned_centre(hdr):
+    """(MOSPRA, MOSPDEC) of a panel captured by the mosaic runner, or None."""
+    try:
+        ra, dec = float(hdr["MOSPRA"]), float(hdr["MOSPDEC"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (ra % 360.0, dec) if -90.0 <= dec <= 90.0 else None
+
+
 def solve_panel(panel, image, known, solver, timeout_s, cancelled):
     """Plate-solve `panel` (its prepared image) with hints from the panels in `known`; sets its WCS."""
     from .solver import SolveError
     t0 = time.monotonic()
     attempts = []
+    planned = _planned_centre(panel.header)
+    if planned is not None:
+        sols = [k.solution for k in known]
+        scale = float(np.median([s.scale_arcsec for s in sols])) if sols else _scale_from_header(panel.header)
+        h, w = image.shape[:2]
+        # the panel was centred within a few arcmin of its planned centre: a field radius will do
+        diag = math.hypot(w, h) * scale / 3600 if scale else 2.0
+        hint = {"ra": planned[0], "dec": planned[1], "radius_deg": min(3.0, max(0.5, diag))}
+        if scale:
+            attempts.append({"scale_arcsec": scale, "scale_tolerance": 0.1 if sols else 0.2, **hint})
+        attempts.append(hint)
     if known:
         sols = [k.solution for k in known]
         scale = float(np.median([s.scale_arcsec for s in sols]))

@@ -16,12 +16,25 @@ FRAME_TYPES = ("LIGHT", "DARK", "FLAT", "BIAS", "DARKFLAT")
 IMAGETYP = {"LIGHT": "Light Frame", "DARK": "Dark Frame", "FLAT": "Flat Field", "BIAS": "Bias Frame",
             "DARKFLAT": "Dark Flat"}
 _UNSAFE = re.compile(r"[^A-Za-z0-9._+-]+")
+MAX_NAME = 64                   # characters of a folder or file name (without ".fits")
+MAX_SEQ_TRIES = 100000          # next_path gives up after this many names in use
 
 
-def safe_name(text: str, fallback: str = "untitled") -> str:
+def safe_name(text: str, fallback: str = "untitled", max_len: int | None = MAX_NAME) -> str:
     """Target names become folder/file names: keep them portable (Windows too)."""
     s = _UNSAFE.sub("_", text.strip()).strip("._")
-    return s[:64] or fallback
+    if max_len is not None:
+        s = s[:max_len]
+    return s or fallback
+
+
+def _shorten(text: str, by: int) -> str:
+    """`text` made `by` characters shorter (at least 1 left) by cutting out its middle."""
+    keep = max(1, len(text) - by)
+    if keep < 8:
+        return text[:keep].rstrip("._") or text[:1]
+    end = min(8, keep // 3)
+    return text[:keep - end - 1].rstrip("._") + "_" + text[-end:].lstrip("._")
 
 
 def observing_night(when: _dt.datetime, rollover_hour: int = 12) -> _dt.date:
@@ -61,13 +74,34 @@ class Storage:
         seq = self._counters.get(key)
         if seq is None:
             seq = self._highest_seq(folder) + 1
-        while True:
-            name = self.profile.name_template.format(seq=seq, **fields)
-            path = folder / f"{safe_name(name)}.fits"
+        for seq in range(seq, seq + MAX_SEQ_TRIES):
+            path = folder / f"{self.file_name(fields, seq)}.fits"
             if not path.exists():
                 self._counters[key] = seq + 1
                 return path
-            seq += 1
+        raise OSError(f"no free file name in {folder} after {MAX_SEQ_TRIES} tries (template "
+                      f"{self.profile.name_template!r})")
+
+    def file_name(self, fields: dict, seq: int) -> str:
+        """The template filled in, at most MAX_NAME characters, always ending in a part that
+        differs per `seq`: a long target is shortened first (in the middle: its end often tells
+        panels apart, "..._P12"); if the name is still too long, or the template has no {seq},
+        "_<seq>" is put at the end (what `_highest_seq` reads back)."""
+        template = self.profile.name_template
+        name = safe_name(template.format(seq=seq, **fields), max_len=None)
+        over = len(name) - MAX_NAME
+        if over > 0 and len(fields["target"]) > 1:
+            name = safe_name(template.format(seq=seq, **dict(fields, target=_shorten(fields["target"], over))),
+                             max_len=None)
+        tail = f"_{seq:04d}"
+        # a template whose text does not change with seq (no {seq} in it, or one formatted away,
+        # e.g. "{seq!s:.0}") would give every frame the same name
+        varies = template.format(seq=seq, **fields) != template.format(seq=seq + 1, **fields)
+        if not varies:
+            name = safe_name(name, max_len=MAX_NAME - len(tail)).rstrip("._") + tail
+        elif len(name) > MAX_NAME:
+            name = name[:MAX_NAME - len(tail)].rstrip("._") + tail
+        return name
 
     @staticmethod
     def _highest_seq(folder: Path) -> int:

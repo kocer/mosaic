@@ -3,6 +3,16 @@
 Live view and the sequencer both need the camera; only one may drive it at a time. Ownership is
 explicit: `acquire(owner)` / `release(owner)`. Live view is a plain owner too, so starting a
 sequence stops the live stream instead of fighting it.
+
+Ownership is enforced, not advisory: `expose`, `abort`, `set` and `disconnect` act only for the
+current owner (`set` and `disconnect` also while nobody or live view holds the camera; live view
+is the user's own stream). Anyone else gets `CameraBusy` (`abort` returns False instead, so an
+abort path never raises). Every change of owner is published as `camera.owner`.
+
+`abort(owner)` is never lost: the driver only interrupts a `snap()` that is already waiting for
+its frame, so an abort that lands just before (or while) `expose` starts the snap is remembered
+until the owner releases the camera; `expose` then refuses to start (StreamError "aborted") or
+the snap in flight is aborted again until it gives up.
 """
 from __future__ import annotations
 
@@ -28,6 +38,10 @@ class CameraDevice:
         self.live_max_fps = live_max_fps
         self._owner = None
         self._lock = threading.RLock()
+        self._closing = False               # disconnect() in progress: nobody may acquire
+        self._abort_pending = False         # abort(owner) for the current owner; cleared on owner change
+        self._exposing = 0                  # id of the expose() in flight (0: none)
+        self._exposures = 0
         self._live_thread = None
         self._live_stop = threading.Event()
 
@@ -65,10 +79,23 @@ class CameraDevice:
         self.bus.emit("camera.settings", settings=self.cam.s)
         self.bus.log(f"camera connected ({'simulated' if self.sim else info.get('usb', 'USB')})")
 
-    def disconnect(self, reason=None):
-        self.stop_live()
+    def disconnect(self, reason=None, owner=None, force=False):
+        """Close the camera. Refused (CameraBusy) while an owner other than `owner` or live view
+        holds it, unless `force` (shutting down, or the device is gone). From the check on nobody
+        can take the camera (acquire raises), so a sequence cannot start under a disconnect."""
         with self._lock:
-            cam, self.cam, self._owner = self.cam, None, None
+            if self.cam is None:
+                return
+            if not force:
+                self._check_owner(owner, "disconnect")
+            self._closing = True
+        try:
+            self.stop_live()
+            with self._lock:
+                cam, self.cam = self.cam, None
+                self._set_owner(None)
+        finally:
+            self._closing = False
         if cam is None:
             return
         try:
@@ -88,12 +115,16 @@ class CameraDevice:
     def settings(self) -> Settings:
         return self.require().s
 
-    def set(self, **kw):
-        """Apply settings (works while live). Returns the new Settings."""
-        cam = self.require()
-        cam.set(**kw)
-        self.bus.emit("camera.settings", settings=cam.s)
-        return cam.s
+    def set(self, owner=None, **kw):
+        """Apply settings (works while live). Returns the new Settings. Refused (CameraBusy) while
+        an owner other than `owner` or live view holds the camera."""
+        with self._lock:
+            cam = self.require()
+            self._check_owner(owner, "change the settings")
+            cam.set(**kw)
+            s = cam.s
+        self.bus.emit("camera.settings", settings=s)
+        return s
 
     # --- ownership ---------------------------------------------------------------------------
     @property
@@ -101,40 +132,86 @@ class CameraDevice:
         return self._owner
 
     def acquire(self, owner, preempt_live=True):
+        if owner is None:
+            raise ValueError("owner must not be None")
         with self._lock:
             self.require()
+            if self._closing:
+                raise CameraBusy("the camera is being disconnected")
             if self._owner in (None, owner):
-                self._owner = owner
+                self._set_owner(owner)
                 return
             busy = self._owner
         if busy == self.LIVE and preempt_live:
             self.stop_live()
             with self._lock:
-                if self._owner is None:
-                    self._owner = owner
+                if self._owner is None and not self._closing and self.cam is not None:
+                    self._set_owner(owner)
                     return
-                busy = self._owner
+                busy = self._owner or "a disconnect"
         raise CameraBusy(f"camera in use by {busy}")
 
     def release(self, owner):
         with self._lock:
-            if self._owner == owner:
-                self._owner = None
+            if owner is not None and self._owner == owner:
+                self._set_owner(None)
+
+    def _set_owner(self, owner):
+        """Call with self._lock held. `camera.owner` is emitted under the lock, so subscribers see
+        the changes in the order they happened (the GUI bridge only queues them)."""
+        previous = self._owner
+        if owner == previous:
+            return
+        self._owner, self._abort_pending = owner, False
+        self.bus.emit("camera.owner", owner=owner, previous=previous)
+
+    def _check_owner(self, owner, what):
+        """Call with self._lock held: may `owner` (None: nobody in particular) change the camera?"""
+        if self._owner not in (None, self.LIVE, owner):
+            raise CameraBusy(f"cannot {what}: the camera is in use by {self._owner}")
 
     # --- exposures (for the sequencer and one-off snapshots) -------------------------------------
     def expose(self, owner, timeout=None, **settings):
-        """One fresh exposure with the given settings (owner must hold the camera)."""
-        if self._owner != owner:
-            raise CameraBusy(f"{owner} does not own the camera")
-        cam = self.require()
-        if settings:
-            self.set(**settings)
-        return cam.snap(timeout)
+        """One fresh exposure with the given settings (owner must hold the camera). Raises
+        StreamError("aborted") without exposing if `abort(owner)` came first."""
+        with self._lock:
+            if owner is None or self._owner != owner:
+                raise CameraBusy(f"{owner} does not own the camera")
+            cam = self.require()
+            if self._abort_pending:
+                raise StreamError("aborted")
+            self._exposures += 1
+            self._exposing = self._exposures
+        try:
+            if settings:
+                self.set(owner, **settings)
+            return cam.snap(timeout)
+        finally:
+            with self._lock:
+                self._exposing = 0
 
-    def abort(self):
-        cam = self.cam
-        if cam is not None:
+    def abort(self, owner):
+        """Interrupt the exposure of `owner` (and refuse its next ones until it releases the
+        camera). Does nothing, and returns False, if `owner` does not hold the camera: nobody can
+        abort an exposure someone else started."""
+        with self._lock:
+            cam = self.cam
+            if cam is None or owner is None or self._owner != owner:
+                return False
+            self._abort_pending = True
+            exposing = self._exposing
+        cam.abort()
+        if exposing:
+            # the driver aborts only a snap that is already waiting for its frame: keep aborting
+            # until this expose() is over, or an abort landing just before the wait is lost
+            threading.Thread(target=self._abort_until_done, args=(cam, exposing), name="mosaic-abort",
+                             daemon=True).start()
+        return True
+
+    def _abort_until_done(self, cam, exposing, period_s=0.02):
+        while self._exposing == exposing:
             cam.abort()
+            time.sleep(period_s)
 
     # --- live view ---------------------------------------------------------------------------
     @property

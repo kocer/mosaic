@@ -465,16 +465,20 @@ class SessionsPanel(QtWidgets.QWidget):
         token = self._load_token
 
         def load(path):
-            img, _hdr = read_fits(path)
-            return img, [compact_card(c) for c in header_cards(read_header_bytes(path))]
+            img, hdr = read_fits(path)
+            try:
+                binning = max(1, int(hdr.get("XBINNING", 1)))
+            except (TypeError, ValueError):
+                binning = 1
+            return img, binning, [compact_card(c) for c in header_cards(read_header_bytes(path))]
 
         def done(result):
             if token != self._load_token:
                 return                       # the user has moved on
-            img, cards = result
+            img, binning, cards = result
             self.header_view.setPlainText("\n".join(cards))
             if self.ctx.window is not None:
-                self.ctx.window.viewer.show_frame(img)
+                self.ctx.window.viewer.show_frame(img, binning=binning)
                 self.ctx.window.statusBar().showMessage(f.path, 5000)
 
         def failed(e):

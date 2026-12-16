@@ -5,6 +5,9 @@ each panel in the plan's route that is still "planned": centre on the panel cent
 (`Pointing.center`, retried once if it fails, then the panel is marked failed and the run moves
 on), then run the panel's sequence: the template's enabled LIGHT steps, target
 "<plan name>_P<row><col>", FITS keywords naming the plan and the panel (MOSPLAN, MOSPANEL, ...).
+A failure that is not the panel's (camera or mount gone, solver unavailable, USB stream error,
+`max_consecutive_failures` panels failing in a row) stops the run instead and leaves the panels
+planned; `retry_failed()` puts failed panels back to planned without forgetting their frames.
 
 Progress is a JSON file next to the plan (`<plan>.progress.json`), written after every saved
 frame: panel state (planned / done / failed / skipped), frames taken, files, the centring
@@ -24,8 +27,13 @@ import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from qhy178.camera import StreamError
+
+from .camera import CameraBusy
 from .mosaicplan import PANEL_STATES, MosaicPlan, _wrap90, _write_json, remaining_steps
-from .sequence import Sequence
+from .pointing import PointingBusy
+from .sequence import Sequence, SequenceBusy
+from .solver import SolverUnavailable
 from .storage import safe_name
 
 
@@ -113,10 +121,19 @@ class MosaicError(RuntimeError):
 
 class MosaicRunner:
     """States: idle -> running <-> paused -> (stopping) -> idle. Pause takes effect inside a
-    panel's sequence (between frames) or, while centring, once the centring is over."""
+    panel's sequence (after the frame being exposed) or, while centring, once the centring is
+    over; a paused panel is centred again on resume (the telescope may have drifted or been moved),
+    and only its missing frames are taken.
+
+    Failures that are not the panel's fault (camera or mount gone, the solver unavailable, a USB
+    stream error, the camera or Pointing held by someone else, `max_consecutive_failures` panels
+    failing in a row) stop the run; the panel being shot stays planned, so the next run continues
+    there. The run's sequences are started with controller "mosaic": the Sequencer refuses pause,
+    abort and stop from anyone else."""
+    CONTROLLER = "mosaic"
 
     def __init__(self, bus, pointing, sequencer, tolerance_arcsec=60.0, max_iterations=5, solve_exposure_s=2.0,
-                 center_attempts=2, rotation_warn_deg=5.0, center_method="sync"):
+                 center_attempts=2, rotation_warn_deg=5.0, center_method="sync", max_consecutive_failures=3):
         self.bus, self.pointing, self.sequencer = bus, pointing, sequencer
         self.tolerance_arcsec = tolerance_arcsec
         self.max_iterations = max_iterations
@@ -124,6 +141,7 @@ class MosaicRunner:
         self.center_attempts = center_attempts
         self.rotation_warn_deg = rotation_warn_deg
         self.center_method = center_method
+        self.max_consecutive_failures = max_consecutive_failures
         self.state = "idle"
         self.plan: MosaicPlan | None = None
         self.progress: Progress | None = None
@@ -136,8 +154,10 @@ class MosaicRunner:
         self._skip = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
+        self._recentre = threading.Event()  # paused since the panel was centred: centre it again
+        self._centre_cancel = threading.Event()     # the running centring's cancel event
         self._seq_done = threading.Event()
-        self._seq_result = (False, "")
+        self._seq_result = (False, False, "", None)
         self._capturing = None              # Sequence object of the panel being shot
         bus.subscribe("sequence.saved", self._on_saved)
         bus.subscribe("sequence.finished", self._on_finished)
@@ -172,6 +192,7 @@ class MosaicRunner:
         self.plan, self.progress, self._steps = plan, progress, steps
         self._abort.clear()
         self._skip.clear()
+        self._recentre.clear()
         self._resume.set()
         self._set_state("running")
         self._thread = threading.Thread(target=self._run, name="mosaic-runner", daemon=True)
@@ -182,17 +203,20 @@ class MosaicRunner:
             if self.state != "running":
                 return
             self._resume.clear()
+            self._recentre.set()
             if self._capturing is not None:
-                self.sequencer.pause()
+                self.sequencer.pause(self.CONTROLLER)
             self._set_state("paused")
 
     def resume(self):
+        """Go on. A panel paused during its sequence ends that sequence (after the frame being
+        exposed), is centred again and then gets its missing frames."""
         with self._lock:
             if self.state != "paused":
                 return
             self._resume.set()
-            if self.sequencer.state == "paused":
-                self.sequencer.resume()
+            if self._capturing is not None:
+                self.sequencer.stop(self.CONTROLLER)
             self._set_state("running")
 
     def abort(self):
@@ -234,6 +258,20 @@ class MosaicRunner:
             self.progress.set_state(pid, "planned", "to be shot again")
             self._emit_panel(pid, "planned")
 
+    def retry_failed(self):
+        """Put every failed panel back to planned, keeping the frames it already has: the next
+        run (or this one, if running) centres it again and takes only its missing frames. Returns
+        the panel ids."""
+        with self._lock:
+            if self.progress is None:
+                raise MosaicError("no plan loaded")
+            pids = [pid for pid, pp in self.progress.panels.items() if pp.state == "failed"]
+            for pid in pids:
+                self.progress.panels[pid].attempts = 0
+                self.progress.set_state(pid, "planned", "to be tried again")
+                self._emit_panel(pid, "planned")
+        return pids
+
     def load(self, plan: MosaicPlan, plan_path=None):
         """Attach a plan (and its stored progress) without running it, so its panels can be
         skipped or redone; returns the Progress."""
@@ -250,17 +288,32 @@ class MosaicRunner:
         return self._thread is None
 
     def _interrupt(self):
+        """Call with self._lock held, after setting _abort or _skip."""
+        self._centre_cancel.set()           # also reaches a centring that has not begun yet
         if self.stage == "centring":
             self.pointing.abort()
         elif self._capturing is not None:
-            self.sequencer.abort()
+            self.sequencer.abort(self.CONTROLLER)
+
+    def _aborted_elsewhere(self, what):
+        """The centring or the sequence was aborted by someone else (Mount panel, shutdown):
+        that is an abort of the run, not a failure of the panel."""
+        with self._lock:
+            if self._abort.is_set() or self._skip.is_set():
+                return
+            self.bus.log(f"mosaic: {what} was aborted outside the mosaic; stopping the run", "warning")
+            self._abort.set()
+            self._resume.set()
+            self._set_state("stopping")
 
     # --- the run ---------------------------------------------------------------------------------
     def _run(self):
         plan, prog = self.plan, self.progress
         dev = self.pointing.device
         solve_settings = None
-        message, completed = "", False
+        message, completed, stopped = "", False, ""
+        streak = []                         # panels failed in a row
+        shooting = None
         try:
             s = dev.settings
             solve_settings = {"roi": s.roi, "bin": s.bin}
@@ -276,10 +329,34 @@ class MosaicRunner:
                 if panel is None:
                     completed = True
                     break
-                self._shoot(panel, solve_settings)
+                stopped = self._devices_missing()
+                if stopped:
+                    break
+                shooting = panel.id
+                try:
+                    outcome, why = self._shoot(panel, solve_settings)
+                finally:
+                    with self._lock:        # between panels there is nothing to skip
+                        self.current = None
+                shooting = None
+                if outcome == "stop":
+                    stopped = why
+                    break
+                if outcome == "failed":
+                    streak.append(panel.id)
+                    if self.max_consecutive_failures and len(streak) >= self.max_consecutive_failures:
+                        stopped = self._systemic_streak(streak, why)
+                        break
+                elif outcome == "done":
+                    streak = []
         except Exception as e:      # noqa: BLE001 - reported; the progress file keeps what was done
             message = f"mosaic {plan.name} stopped: {type(e).__name__}: {e}"
+            if shooting is not None:
+                self._emit_panel(shooting, "planned", message=message)
         finally:
+            if self.sequencer.controller == self.CONTROLLER:     # never leave a sequence of ours behind
+                self.sequencer.abort(self.CONTROLLER)
+                self.sequencer.wait(30)
             self.current = self.stage = None
             self._capturing = None
             if solve_settings is not None:
@@ -292,6 +369,9 @@ class MosaicRunner:
             if not message:
                 if aborted:
                     message = f"mosaic {plan.name} aborted: {len(done)} of {len(prog.panels)} panels done"
+                elif stopped:
+                    message = (f"mosaic {plan.name} stopped: {stopped}; {len(done)} of {len(prog.panels)} panels "
+                               f"done, the rest stay planned for the next run")
                 else:
                     message = (f"mosaic {plan.name} finished: {len(done)} of {len(prog.panels)} panels done"
                                + (f", failed {', '.join(failed)}" if failed else "")
@@ -303,94 +383,168 @@ class MosaicRunner:
                           done=done, failed=failed, skipped=skipped)
             self._set_state("idle")
 
+    def _devices_missing(self):
+        if not self.pointing.device.connected:
+            return "the camera is not connected"
+        if not self.pointing.mount.connected:
+            return "the mount is not connected"
+        return ""
+
+    def _systemic(self, error):
+        """Why `error` (raised while centring or shooting a panel) is not that panel's fault, so
+        the run must stop; "" if it may be the panel's (clouds, a target below the horizon...)."""
+        missing = self._devices_missing()
+        if missing:
+            return missing
+        if error is None:
+            return ""
+        if isinstance(error, SolverUnavailable):
+            return f"plate solving is unavailable: {error}"
+        if isinstance(error, (CameraBusy, SequenceBusy, PointingBusy)):
+            return f"{error}"
+        if isinstance(error, (StreamError, OSError)):     # USB stream, timeouts, a full disk
+            return f"{type(error).__name__}: {error}"
+        return ""
+
+    def _systemic_streak(self, streak, why):
+        """`streak` panels failed in a row: put them back to planned (the cause is most likely
+        not the panels) and return the reason to stop."""
+        for pid in streak:
+            self.progress.set_state(pid, "planned", f"reset: {len(streak)} panels failed in a row")
+            self._emit_panel(pid, "planned")
+        return f"{len(streak)} panels failed in a row (last: {why})"
+
     def _shoot(self, panel, solve_settings):
+        """Centre and shoot one panel; returns (outcome, message), outcome "done", "failed",
+        "skipped", "aborted" or "stop" (a systemic failure: the panel stays planned)."""
         plan, prog = self.plan, self.progress
         pp = prog.panels[panel.id]
-        self._skip.clear()
-        self.current = panel.id
-        # --- centre ---
-        result = None
-        for attempt in range(1, max(1, self.center_attempts) + 1):
-            if self._abort.is_set() or self._skip.is_set():
-                break               # pressed between two operations: Pointing would not see it
-            self.stage = "centring"
-            self._emit_panel(panel.id, "centring", attempt=attempt)
-            self._restore(solve_settings)
-            result = self.pointing.center(panel.ra, panel.dec, tolerance_arcsec=self.tolerance_arcsec,
-                                          max_iterations=self.max_iterations, exposure_s=self.solve_exposure_s,
-                                          method=self.center_method)
-            pp.attempts += 1
-            if result.success or self._abort.is_set() or self._skip.is_set():
-                break
-            if attempt < self.center_attempts:
-                self.bus.log(f"mosaic {panel.id}: {result.message}; trying again", "warning")
-        self.stage = None
-        if self._abort.is_set():
-            self._emit_panel(panel.id, "planned", message="aborted")
-            return
-        if self._skip.is_set():
-            prog.set_state(panel.id, "skipped", "skipped by the user")
-            self._emit_panel(panel.id, "skipped")
-            return
-        if not result.success:
-            prog.set_state(panel.id, "failed", result.message)
-            self.bus.log(f"mosaic {panel.id} failed: {result.message}", "error")
-            self._emit_panel(panel.id, "failed", message=result.message)
-            return
-        sol = result.solved
-        pp.solved = {"ra": sol.ra, "dec": sol.dec, "rotation_deg": sol.solution.rotation_deg,
-                     "flipped": sol.solution.flipped, "residual_arcsec": result.residual_arcsec,
-                     "width_deg": sol.solution.width_deg, "height_deg": sol.solution.height_deg}
-        prog.save()
-        off = _wrap90(sol.solution.rotation_deg - plan.grid_pa_deg)
-        if abs(off) > self.rotation_warn_deg:
-            self.bus.log(f"mosaic {panel.id}: the camera is at {sol.solution.rotation_deg:.1f}°, the plan at "
-                         f"{plan.grid_pa_deg:.1f}° ({off:+.1f}°): the overlaps will differ from the plan", "warning")
-        # --- shoot ---
-        self._resume.wait()                 # a pause pressed while centring holds here
-        if self._abort.is_set() or self._skip.is_set():
+        with self._lock:                    # a skip from now on is for this panel
+            self._skip.clear()
+            self.current = panel.id
+        while True:
+            self._recentre.clear()
+            # --- centre ---
+            result, why = self._centre(panel, solve_settings)
+            if self._abort.is_set():
+                self._emit_panel(panel.id, "planned", message="aborted")
+                return "aborted", ""
             if self._skip.is_set():
                 prog.set_state(panel.id, "skipped", "skipped by the user")
                 self._emit_panel(panel.id, "skipped")
-            return
-        steps = remaining_steps(self._steps, pp.frames)
-        if not steps:
-            prog.set_state(panel.id, "done", "all frames were already taken")
-            self._emit_panel(panel.id, "done")
-            return
-        seq = Sequence(name=f"{plan.name} {panel.id}", target=f"{plan.name}_{panel.id}", steps=steps,
-                       headers=panel_headers(plan, panel, result.residual_arcsec))
-        self._seq_done.clear()
-        with self._lock:
-            self.stage = "capturing"
-            self._capturing = seq
-            self._emit_panel(panel.id, "capturing")
-            try:
-                self.sequencer.start(seq)
-            except Exception as e:   # noqa: BLE001 - this panel fails, the run goes on
-                self._capturing = None
-                self.stage = None
-                prog.set_state(panel.id, "failed", f"sequence: {e}")
-                self._emit_panel(panel.id, "failed", message=f"sequence: {e}")
-                return
-            if not self._resume.is_set():
-                self.sequencer.pause()
-        self._seq_done.wait()
-        with self._lock:
-            self._capturing = None
-            self.stage = None
-        completed, msg = self._seq_result
-        if completed:
-            prog.set_state(panel.id, "done", msg)
-            self._emit_panel(panel.id, "done")
-        elif self._skip.is_set():
-            prog.set_state(panel.id, "skipped", "skipped by the user")
-            self._emit_panel(panel.id, "skipped")
-        elif self._abort.is_set():
-            self._emit_panel(panel.id, "planned", message="aborted")
-        else:
+                return "skipped", ""
+            if why:
+                self._emit_panel(panel.id, "planned", message=why)
+                return "stop", why
+            if not result.success:
+                prog.set_state(panel.id, "failed", result.message)
+                self.bus.log(f"mosaic {panel.id} failed: {result.message}", "error")
+                self._emit_panel(panel.id, "failed", message=result.message)
+                return "failed", result.message
+            sol = result.solved
+            pp.solved = {"ra": sol.ra, "dec": sol.dec, "rotation_deg": sol.solution.rotation_deg,
+                         "flipped": sol.solution.flipped, "residual_arcsec": result.residual_arcsec,
+                         "width_deg": sol.solution.width_deg, "height_deg": sol.solution.height_deg}
+            prog.save()
+            off = _wrap90(sol.solution.rotation_deg - plan.grid_pa_deg)
+            if abs(off) > self.rotation_warn_deg:
+                self.bus.log(f"mosaic {panel.id}: the camera is at {sol.solution.rotation_deg:.1f}°, the plan at "
+                             f"{plan.grid_pa_deg:.1f}° ({off:+.1f}°): the overlaps will differ from the plan", "warning")
+            # --- shoot ---
+            steps = remaining_steps(self._steps, pp.frames)
+            if not steps:
+                prog.set_state(panel.id, "done", "all frames were already taken")
+                self._emit_panel(panel.id, "done")
+                return "done", ""
+            seq = Sequence(name=f"{plan.name} {panel.id}", target=f"{plan.name}_{panel.id}", steps=steps,
+                           headers=panel_headers(plan, panel, result.residual_arcsec))
+            self._seq_done.clear()
+            error = None
+            with self._lock:                # abort, skip and pause take this lock: no gap before the start
+                go = not (self._abort.is_set() or self._skip.is_set() or self._recentre.is_set())
+                if go:
+                    self.stage = "capturing"
+                    self._capturing = seq
+                    try:
+                        self.sequencer.start(seq, controller=self.CONTROLLER)
+                    except Exception as e:   # noqa: BLE001 - nothing can be shot: the run stops
+                        self._capturing = None
+                        self.stage = None
+                        error = e
+            if error is not None:
+                why = self._systemic(error) or f"the panel's sequence did not start: {type(error).__name__}: {error}"
+                self._emit_panel(panel.id, "planned", message=why)
+                return "stop", why
+            if go:
+                self._emit_panel(panel.id, "capturing")
+                self._seq_done.wait()
+                with self._lock:
+                    self._capturing = None
+                    self.stage = None
+                completed, seq_aborted, msg, error = self._seq_result
+                if completed:
+                    prog.set_state(panel.id, "done", msg)
+                    self._emit_panel(panel.id, "done")
+                    return "done", ""
+            if self._skip.is_set():
+                prog.set_state(panel.id, "skipped", "skipped by the user")
+                self._emit_panel(panel.id, "skipped")
+                return "skipped", ""
+            if self._abort.is_set():
+                self._emit_panel(panel.id, "planned", message="aborted")
+                return "aborted", ""
+            if not go or (seq_aborted and self._recentre.is_set()):
+                # paused since the centring: hold, then centre again before the (missing) frames
+                self._emit_panel(panel.id, "planned", message="paused; it is centred again on resume")
+                self._resume.wait()
+                continue
+            if seq_aborted:
+                self._aborted_elsewhere("the panel's sequence")
+                self._emit_panel(panel.id, "planned", message="aborted")
+                return "aborted", ""
+            why = self._systemic(error)
+            if why:
+                self._emit_panel(panel.id, "planned", message=why)
+                return "stop", why
             prog.set_state(panel.id, "failed", msg)
             self._emit_panel(panel.id, "failed", message=msg)
+            return "failed", msg
+
+    def _centre(self, panel, solve_settings):
+        """Centre on the panel (retried up to `center_attempts` times). Returns (CenterResult or
+        None, the reason to stop the run or "")."""
+        pp = self.progress.panels[panel.id]
+        result = None
+        for attempt in range(1, max(1, self.center_attempts) + 1):
+            with self._lock:
+                if self._abort.is_set() or self._skip.is_set():
+                    break
+                self._centre_cancel = threading.Event()     # abort/skip set it from now on
+                cancel = self._centre_cancel
+                self.stage = "centring"
+            self._emit_panel(panel.id, "centring", attempt=attempt)
+            self._restore(solve_settings)
+            try:
+                result = self.pointing.center(panel.ra, panel.dec, tolerance_arcsec=self.tolerance_arcsec,
+                                              max_iterations=self.max_iterations, exposure_s=self.solve_exposure_s,
+                                              method=self.center_method, cancel=cancel)
+            except PointingBusy as e:
+                self.stage = None
+                return None, f"plate solving is busy: {e}"
+            finally:
+                self.stage = None
+            pp.attempts += 1
+            if result.success or self._abort.is_set() or self._skip.is_set():
+                break
+            if result.aborted:
+                self._aborted_elsewhere("the centring")
+                break
+            why = self._systemic(getattr(result, "error", None))
+            if why:
+                return result, why
+            if attempt < self.center_attempts:
+                self.bus.log(f"mosaic {panel.id}: {result.message}; trying again", "warning")
+        return result, ""
 
     def _restore(self, settings):
         dev = self.pointing.device
@@ -401,9 +555,9 @@ class MosaicRunner:
             self.bus.log(f"could not restore the camera's ROI/binning: {e}", "warning")
 
     # --- events ----------------------------------------------------------------------------------
-    def _on_saved(self, topic, path, frame_type, **_):
+    def _on_saved(self, topic, path, frame_type, sequence=None, **_):
         seq = self._capturing
-        if seq is None or frame_type != "LIGHT" or self.current is None:
+        if seq is None or sequence is not seq or frame_type != "LIGHT" or self.current is None:
             return
         pid = self.current
         pp = self.progress.panels[pid]
@@ -414,9 +568,9 @@ class MosaicRunner:
         self.progress.save()
         self._emit_panel(pid, "capturing")
 
-    def _on_finished(self, topic, completed, message, **_):
-        if self._capturing is not None:
-            self._seq_result = (completed, message)
+    def _on_finished(self, topic, completed, message, aborted=False, error=None, sequence=None, **_):
+        if self._capturing is not None and sequence is self._capturing:
+            self._seq_result = (completed, aborted, message, error)
             self._seq_done.set()
 
     def _set_state(self, state):

@@ -133,7 +133,7 @@ class ProfileDialog(QtWidgets.QDialog):
         f.addRow("Aperture", self.aperture)
         f.addRow("Image scale", self.scale)
         self.use_solved_btn = None
-        if solved is not None:
+        if solved is not None and solved.binning:     # the binning of an image may be unknown
             fl = self.solved_focal_length()
             self.use_solved_btn = QtWidgets.QPushButton(f"Use the solved scale as focal length ({fl:.0f} mm)")
             self.use_solved_btn.setToolTip(f'last plate solution: {solved.solution.scale_arcsec:.3f}"/px at '
@@ -401,10 +401,10 @@ class MainWindow(QtWidgets.QMainWindow):
             img = np.where(finite, img, np.percentile(img[finite], 0.1) if finite.any() else 0).astype(img.dtype)
         self.viewer.clear_solution()
         try:
-            self._opened_binning = max(1, int(hdr.get("XBINNING", 1)))
+            binning = max(1, int(hdr.get("XBINNING", 1)))
         except (TypeError, ValueError):
-            self._opened_binning = 1
-        self.viewer.show_frame(img)
+            binning = 1
+        self.viewer.show_frame(img, binning=binning)
         self.statusBar().showMessage(path, 5000)
 
     def solve_view(self):
@@ -414,7 +414,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.ctx.error("nothing to solve: no image in the viewer")
             return
         frame = self.viewer.frame
-        binning = frame.settings.bin if frame is not None else getattr(self, "_opened_binning", 1)
+        binning = self.viewer.binning           # None: unknown (no scale hint from the profile)
         self.statusBar().showMessage("solving...")
         self.solve_action.setEnabled(False)
 
@@ -454,19 +454,28 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.viewer.show_frame(data["image"], data["frame"])
         elif topic == "stack.live":
             if self.ctx.live_stacker.enabled and data["image"] is not None:
-                self.viewer.show_frame(data["image"])
+                self.viewer.show_frame(data["image"], binning=data.get("binning"))
         elif topic == "stack.state":
             if data["state"] == "done" and data["image"] is not None:
-                self.viewer.show_frame(data["image"])
+                self.viewer.show_frame(data["image"], binning=(data.get("record") or {}).get("binning"))
         elif topic in ("camera.disconnected", "live.state") and not data.get("running", False):
             self.fps_label.setText("")
         elif topic == "pointing.solved":
             self.viewer.set_solution(data["solution"])
             self.statusBar().showMessage(f"solved: {data['solution'].describe()}", 15000)
         elif topic == "pointing.state":
-            self.solve_action.setEnabled(not data["busy"])
+            self._pointing_busy = data["busy"]
+            self._update_solve_action()
+        elif topic == "mosaic.state":
+            self._mosaic_running = data["state"] != "idle"
+            self._update_solve_action()
         elif topic == "mount.goto" or (topic == "mount.position" and data["slewing"]):
             self.viewer.clear_solution()          # the overlay no longer describes the view
+
+    def _update_solve_action(self):
+        """Solve needs Pointing; a running mosaic owns it (also between two centrings)."""
+        self.solve_action.setEnabled(not getattr(self, "_pointing_busy", False)
+                                     and not getattr(self, "_mosaic_running", False))
 
     def _hovered(self, v):
         if v is None:
@@ -489,10 +498,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.ctx.mosaic_runner.abort()
             self.ctx.mosaic_runner.wait(10)
             self.ctx.pointing.abort()
+            self.ctx.pointing.wait_idle(10)        # its solve-field (and children) are gone then
             if self.ctx.sequencer.state != "idle":
-                self.ctx.sequencer.abort()
+                self.ctx.sequencer.abort(controller=self.ctx.sequencer.controller)
                 self.ctx.sequencer.wait(10)
-            self.ctx.device.disconnect()
+            self.ctx.device.disconnect(force=True)
             self.ctx.mount.disconnect()
             self.ctx.calib_builder.cancel()
             self.ctx.calib_builder.wait(10)

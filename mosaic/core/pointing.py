@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass
 
 from . import astro
-from .solver import Solution, SolveError
+from .solver import Solution, SolveError, SolverUnavailable
 
 IMG_W, IMG_H = 3056, 2048          # qhy178.protocol: the sensor's effective image
 
@@ -43,7 +43,7 @@ class Solved:
     solution: Solution
     ra: float                      # J2000 of the sensor centre (= the solution centre for a full frame)
     dec: float
-    binning: int
+    binning: int | None            # None: an image of unknown binning
     source: str                    # "camera" or "image"
     mount_ra: float | None = None  # where the mount reported to point when the frame was taken
     mount_dec: float | None = None
@@ -64,6 +64,7 @@ class CenterResult:
     message: str
     solved: Solved | None = None
     aborted: bool = False
+    error: BaseException | None = None      # the exception that ended a failed run (None: aborted or off target)
 
 
 def sensor_centre_pixel(settings, shape):
@@ -101,21 +102,31 @@ class Pointing:
         return self.operation is not None
 
     def abort(self):
-        """Stop the running operation: cancels the exposure, the solve and a slew it started."""
+        """Stop the running operation: cancels the exposure, the solve and a slew it started. The
+        camera is only interrupted if this operation owns it (a solve of an image does not; the
+        camera may be exposing for someone else)."""
         if self.operation is None:
             return
         self._abort.set()
-        self.device.abort()
+        self.device.abort(self.OWNER)
         if self._slewing and self.mount.connected:
             try:
                 self.mount.stop()
             except Exception as e:     # noqa: BLE001 - reported, the abort goes on
                 self.bus.log(f"could not stop the slew: {e}", "error")
 
+    def wait_idle(self, timeout=None):
+        """Wait until no operation runs; True if idle."""
+        if not self._lock.acquire(timeout=-1 if timeout is None else timeout):
+            return False
+        self._lock.release()
+        return True
+
     # --- operations ------------------------------------------------------------------------------
     def solve_image(self, image, binning=1, settings=None, use_mount_hint=True) -> Solved:
         """Solve an image that is already here (e.g. the one in the viewer). `settings` (the
-        qhy178.Settings it was taken with, if known) locates the sensor centre in it."""
+        qhy178.Settings it was taken with, if known) locates the sensor centre in it. `binning`
+        None means unknown: no scale hint from the profile, and no focal length is suggested."""
         with self._operation("solve"):
             try:
                 pos = self._mount_position() if use_mount_hint else None
@@ -162,15 +173,17 @@ class Pointing:
             return solved
 
     def center(self, ra, dec, tolerance_arcsec=30.0, max_iterations=5, exposure_s=2.0, retries=2,
-               max_exposure_s=30.0, method="sync") -> CenterResult:
+               max_exposure_s=30.0, method="sync", cancel: threading.Event | None = None) -> CenterResult:
         """Bring J2000 (ra, dec) to the sensor centre: goto -> expose -> solve; while the residual
         is above the tolerance, correct and go again. method "sync" syncs the mount to each
         solution (the next goto then uses the corrected model); "offset" leaves the mount's model
         alone and aims the goto off by the measured error. Never raises for a failed run: the
-        result (and `pointing.finished`) says what happened."""
+        result (and `pointing.finished`) says what happened. `cancel` (optional) is the caller's
+        abort event: set before the call or at any time during it, it aborts the centring like
+        `abort()` does (a caller can cancel a centring that has not begun yet)."""
         if method not in ("sync", "offset"):
             raise ValueError("method is 'sync' or 'offset'")
-        with self._operation("center"):
+        with self._operation("center", cancel):
             aim = (ra % 360.0, dec)
             residual, solved, it = None, None, 0
             try:
@@ -209,19 +222,22 @@ class Pointing:
             except PointingAborted:
                 result = CenterResult(False, it, residual, "centring aborted", solved, aborted=True)
             except Exception as e:     # noqa: BLE001 - every failure ends the run cleanly and is reported
+                aborted = self._abort.is_set()
                 result = CenterResult(False, it, residual, f"centring failed: {self._fail_message(e)}", solved,
-                                      aborted=self._abort.is_set())
+                                      aborted=aborted, error=None if aborted else e)
             self._finish("center", result.success, result.message, solved=result.solved, iterations=result.iterations,
                          residual_arcsec=result.residual_arcsec, aborted=result.aborted)
             return result
 
     # --- pieces ----------------------------------------------------------------------------------
     @contextlib.contextmanager
-    def _operation(self, name):
+    def _operation(self, name, cancel=None):
         if not self._lock.acquire(blocking=False):
             raise PointingBusy(f"pointing busy ({self.operation})")
+        # a fresh event per operation (or the caller's): an abort meant for this operation that
+        # arrives before it starts is kept, and one for a finished operation cannot leak into it
+        self._abort = cancel if cancel is not None else threading.Event()
         self.operation = name
-        self._abort.clear()
         self.bus.emit("pointing.state", busy=True, operation=name)
         try:
             yield
@@ -243,7 +259,7 @@ class Pointing:
         finally:
             try:
                 if dev.connected and dev.settings.exposure_us != saved_exposure:
-                    dev.set(exposure_us=saved_exposure)
+                    dev.set(self.OWNER, exposure_us=saved_exposure)
             except Exception as e:     # noqa: BLE001
                 self.bus.log(f"could not restore the exposure: {e}", "warning")
             dev.release(self.OWNER)
@@ -304,6 +320,8 @@ class Pointing:
             except SolveError as e:
                 if self._abort.is_set():
                     raise PointingAborted("aborted") from None
+                if isinstance(e, SolverUnavailable):
+                    raise                           # a longer exposure will not install solve-field
                 nxt = min(exp * 2, max_exposure_s) if attempt < retries and exp < max_exposure_s else None
                 self.bus.emit("pointing.solve_failed", message=str(e), exposure_s=exp, retry_exposure_s=nxt,
                               attempt=attempt + 1)
@@ -313,14 +331,14 @@ class Pointing:
                 exp = nxt
 
     def _solve(self, image, binning, settings, pos, source) -> Solved:
-        scale = self.profile.pixel_scale_arcsec(binning)
+        scale = self.profile.pixel_scale_arcsec(binning) if binning else None
         ra_h, dec_h = pos if pos else (None, None)
         sol = self._solve_ladder(image, scale, ra_h, dec_h)
         if settings is not None:
             ra, dec = sol.pixel_to_sky(*sensor_centre_pixel(settings, sol.shape))
         else:
             ra, dec = sol.ra, sol.dec
-        solved = Solved(sol, ra % 360.0, dec, int(binning), source, ra_h, dec_h, time.time())
+        solved = Solved(sol, ra % 360.0, dec, int(binning) if binning else None, source, ra_h, dec_h, time.time())
         self.last = solved
         if source == "camera":
             self.last_camera = solved
@@ -330,7 +348,8 @@ class Pointing:
                       binning=solved.binning, source=source, mount_offset_arcsec=off,
                       image=image)
         self.bus.log(f"solved: {sol.describe()}" + (f"; mount off by {_fmt_arcsec(off)}" if off is not None else ""))
-        self._suggest_focal_length(sol, binning)
+        if binning:
+            self._suggest_focal_length(sol, binning)
         return solved
 
     def _solve_ladder(self, image, scale, ra_h, dec_h):
@@ -352,7 +371,7 @@ class Pointing:
                                          radius_deg=self.hint_radius_deg, timeout_s=self.solve_timeout_s,
                                          cancel=self._abort)
             except SolveError as e:
-                if self._abort.is_set():
+                if self._abort.is_set() or isinstance(e, SolverUnavailable):
                     raise
                 err = e
         raise err

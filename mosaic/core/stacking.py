@@ -589,7 +589,8 @@ def _record(frames, prepared, registered, norm, used, ref_i, rejected, kept_valu
     times = [t for t in (_frame_time(f.header) for f in frames) if t is not None]
     return {
         "id": uuid.uuid4().hex[:12], "file": out_path.name, "weights_file": _weights_path(out_path).name,
-        "width": w, "height": h, "reference": frames[ref_i].path, "nframes": len(used), "ninput": len(frames) + len(skipped),
+        "width": w, "height": h, "binning": frames[ref_i].mode.bin, "reference": frames[ref_i].path, "nframes": len(used),
+        "ninput": len(frames) + len(skipped),
         "method": opt.method, "kappa_low": opt.kappa_low if opt.clipping else None,
         "kappa_high": opt.kappa_high if opt.clipping else None,
         "iterations": opt.iterations if opt.clipping else None, "weighting": opt.weighting,
@@ -629,7 +630,14 @@ def _write_stack(out_path, image, wmap, rec, ref_header):
     out_path = Path(out_path)
     hdr = {k: ref_header[k] for k in ("OBJECT", "INSTRUME", "TELESCOP", "FOCALLEN", "APTDIA", "XPIXSZ", "YPIXSZ",
                                        "GAIN", "OFFSET", "XBINNING", "YBINNING", "XORGSUBF", "YORGSUBF", "BITDEPTH",
-                                       "SITELAT", "SITELONG", "OBSERVER") if k in ref_header}
+                                       "SITELAT", "SITELONG", "OBSERVER", "OBJCTRA", "OBJCTDEC") if k in ref_header}
+    # the mosaic keywords (MOSPLAN, MOSPANEL, MOSPRA/MOSPDEC, ...: which panel this is and where it
+    # was planned) and the reference frame's celestial WCS: the stack is on the reference's pixel
+    # grid, so that WCS describes the stack too
+    from .assembly import WCS_KEY, has_celestial_wcs
+    hdr.update({k: v for k, v in ref_header.items() if str(k).startswith("MOS")})
+    if has_celestial_wcs(ref_header):
+        hdr.update({k: v for k, v in ref_header.items() if WCS_KEY.match(str(k))})
     used = [f for f in rec["frames"] if f["used"]]
     hdr.update({
         "IMAGETYP": "Light Frame", "FRAMETYP": "LIGHT", "STACKED": (True, "registered and combined by mosaic"),
