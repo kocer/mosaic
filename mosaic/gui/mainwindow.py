@@ -14,6 +14,7 @@ from ..core.mount import MountDevice, SimLX200Port
 from ..core.pointing import Pointing, PointingBusy
 from ..core.library import Library as SessionLibrary
 from ..core.livestack import LiveStacker
+from ..core.mosaicrun import MosaicRunner
 from ..core.profile import Profile
 from ..core.sequence import Sequencer
 from ..core.skysim import Optics
@@ -25,6 +26,7 @@ from .bridge import QtBridge, run_async
 from .panels.calibration import CalibrationPanel
 from .panels.camera import CameraPanel
 from .panels.log import LogPanel
+from .panels.mosaic import MosaicPanel
 from .panels.mount import MountPanel
 from .panels.sequence import SequencePanel
 from .panels.sessions import SessionsPanel
@@ -54,6 +56,7 @@ class Context:
         self.pointing = Pointing(self.bus, self.device, self.mount, self.solver, self.profile)
         self.storage = Storage(self.profile)
         self.sequencer = Sequencer(self.bus, self.device, self.storage)
+        self.mosaic_runner = MosaicRunner(self.bus, self.pointing, self.sequencer)
         self.calib_library = Library(lambda: self.profile.storage_root)
         self.calib_builder = MasterBuilder(self.bus, self.calib_library)
         self.step_tracker = StepTracker(self.bus)
@@ -202,6 +205,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.calibration_panel = CalibrationPanel(ctx)
         self.sessions_panel = SessionsPanel(ctx)
         self.stack_panel = StackPanel(ctx)
+        self.mosaic_panel = MosaicPanel(ctx)
         self.docks = {}
         self._dock("Camera", self.camera_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
         self._dock("Mount", self.mount_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
@@ -216,6 +220,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabifyDockWidget(self.docks["Sequence"], self.docks["Sessions"])
         self._dock("Stack", self.stack_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
         self.tabifyDockWidget(self.docks["Sequence"], self.docks["Stack"])
+        self._dock("Mosaic", self.mosaic_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
+        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Mosaic"])
         self.docks["Sequence"].raise_()
 
         self.pix_label = QtWidgets.QLabel()
@@ -309,6 +315,9 @@ class MainWindow(QtWidgets.QMainWindow):
         st = t.addAction("Stack frames...")
         st.setToolTip("register and combine light frames (Stack panel)")
         st.triggered.connect(self.show_stack_panel)
+        mo = t.addAction("Plan a mosaic...")
+        mo.setToolTip("lay out and shoot a panel mosaic (Mosaic panel)")
+        mo.triggered.connect(self.show_mosaic_panel)
         rs = t.addAction("Rescan sessions")
         rs.setToolTip("re-read the storage folder into the Sessions panel")
         rs.triggered.connect(self.sessions_panel.rescan)
@@ -323,12 +332,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer.set_night(on, self.ctx.colors)
         self.calibration_panel.refresh()          # status colours come from ctx.colors
         self.sessions_panel.apply_theme()
+        self.mosaic_panel.apply_theme()
         self.settings.setValue("night", on)
 
     def reset_layout(self):
         L, R, B = (QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, QtCore.Qt.DockWidgetArea.RightDockWidgetArea,
                    QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
-        areas = {"Camera": L, "Mount": L, "Sequence": R, "Calibration": R, "Sessions": R, "Stack": R, "Log": B}
+        areas = {"Camera": L, "Mount": L, "Sequence": R, "Calibration": R, "Sessions": R, "Stack": R, "Mosaic": R,
+                 "Log": B}
         for title, d in self.docks.items():
             d.setFloating(False)
             d.show()
@@ -344,6 +355,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def show_stack_panel(self):
         d = self.docks["Stack"]
+        d.show()
+        d.raise_()
+
+    def show_mosaic_panel(self):
+        d = self.docks["Mosaic"]
         d.show()
         d.raise_()
 
@@ -451,6 +467,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("state", self.saveState())
         try:
+            self.ctx.mosaic_runner.abort()
+            self.ctx.mosaic_runner.wait(10)
             self.ctx.pointing.abort()
             if self.ctx.sequencer.state != "idle":
                 self.ctx.sequencer.abort()

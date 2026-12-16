@@ -62,6 +62,10 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `stack.progress` | `fraction` (0..1), `message` | StackRunner |
 | `stack.live` | `image` (float32 running mean, or None before a reference), `frames_used`, `frames_rejected`, `rejected` (list of {`path`, `reason`}, newest last), `last` (dict: `path`, `accepted`, `reason`, `registration`, `ms`, ...), `reference` (path or None), `pending`, `total_exposure_s` | LiveStacker (after every frame) |
 | `stack.live_state` | `enabled` (bool), `frames_used` | LiveStacker (enable, disable, reset) |
+| `mosaic.state` | `state` ("idle", "running", "paused", "stopping"), `plan` (MosaicPlan or None), `panel` (id or None) | MosaicRunner |
+| `mosaic.panel` | `panel` (id, "P12"), `state` ("centring", "capturing", "done", "failed", "skipped", "planned"), `frames_done`, `frames_total` (LIGHT frames per panel), `attempt` (centring attempt or None), `message`, `solved` (dict: ra, dec, rotation_deg, residual_arcsec, ... or None) | MosaicRunner (state changes and every saved frame) |
+| `mosaic.progress` | `panels_done`, `panels_total`, `frames_done`, `frames_total`, `current` (panel id or None) | MosaicRunner (with every `mosaic.panel`) |
+| `mosaic.finished` | `completed` (bool), `aborted` (bool), `message`, `done`, `failed`, `skipped` (lists of panel ids) | MosaicRunner |
 | `log` | `level` ("info", "warning", "error"), `message` | anyone |
 
 ## Core modules (phase 1)
@@ -77,7 +81,7 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   used by Siril/PixInsight/ASTAP: `IMAGETYP`, `OBJECT`, `EXPTIME`, `GAIN`, `OFFSET`,
   `XBINNING`, `FOCALLEN`, `APTDIA`, `XPIXSZ`, `SITELAT`, `SITELONG`, `DATE-OBS`, ...).
 * `core/sequence.py`: `Sequence` (a list of `Step`s: frame type, count, exposure, gain, offset,
-  bits, bin, ROI, target) and `Sequencer` (worker thread; pause, resume, abort; progress and
+  bits, bin, ROI, target; optional extra FITS `headers` for every frame) and `Sequencer` (worker thread; pause, resume, abort; progress and
   ETA; one FITS per frame).
 * `core/calibration.py`: master bias/dark/dark-flat/flat building (per-pixel iterative
   kappa-sigma mean or median, in row strips so memory does not grow with the frame count;
@@ -147,6 +151,30 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   view if it had stopped it. Positions are those of the sensor centre, also for ROI or binned
   frames.
 
+## Core modules (phase 4: mosaics)
+
+* `core/mosaicplan.py`: `MosaicPlan` (centre J2000, rows x cols, overlap, panel field from the
+  profile and the capture ROI/binning or from a plate solution, camera rotation as in
+  `core/solver.py`, optional mosaic rotation, start corner, route, the capture template). Panel
+  centres are laid out on the gnomonic tangent plane of the mosaic centre (never as RA/Dec
+  offsets); each panel also gets the local position angle of the grid's "up" (the rotation that
+  would tile exactly). An equatorial mount keeps one camera rotation everywhere, so at high
+  declination off-centre panels turn against the grid; `warnings()` reports the worst-corner
+  overlap that leaves, measured on the sky. Helpers: auto-size to a catalogue ellipse or a
+  rectangle, serpentine order (along rows or columns, whichever slews less; from a corner or the
+  corner panel nearest the meridian), time estimate (assumed overheads, stated), visibility per
+  panel over the night (Sun below -12 deg, low-precision Sun), JSON save/load.
+* `core/mosaicrun.py`: `MosaicRunner(bus, pointing, sequencer)` shoots a plan from its own thread:
+  per panel `Pointing.center` (retried once, then the panel is marked failed and the run goes
+  on), then a `Sequence` of the template's enabled LIGHT steps with target `<plan>_P<row><col>`
+  and FITS keywords `MOSPLAN`, `MOSPANEL`, `MOSROW`, `MOSCOL`, `MOSNROW`, `MOSNCOL`, `MOSOVLAP`,
+  `MOSPRA`/`MOSPDEC` (planned panel centre), `MOSCRA`/`MOSCDEC` (mosaic centre), `MOSROT`, `MOSFP`
+  (layout fingerprint), `MOSCRES` (centring residual), `MOSOBJ`. `Sequence.headers` carries them
+  to `Storage.save`. Progress (`<plan>.progress.json`, written after every frame) makes a run
+  resumable: a restart re-centres a partly shot panel and takes only its missing frames. Pause,
+  abort, skip (the current or any panel) and redo. The camera's ROI/binning from the start of
+  the run is put back before each centring (the sequence may use a small ROI) and at the end.
+
 ## GUI (phase 1)
 
 Main window with dockable, persistent panels: image viewer (pyqtgraph: GPU LUT, histogram and
@@ -170,6 +198,18 @@ the mount slews or a frame of another size arrives); the Equipment dialog offers
 that the last solved scale implies. The camera panel's simulated camera can show "random stars"
 or "sky at the simulated mount" (`mosaic --sim --sky`).
 
+Phase 4 additions: Mosaic panel (Tools > Plan a mosaic..., tabbed with the right-hand panels): a
+gnomonic sky map around the plan centre in degrees (east left, north up) with catalogue ellipses
+and labels, optional index stars (query-starkd through the shared `StarCatalogue`, off the GUI
+thread, cached), the panels numbered in shooting order and coloured by state from the theme
+(planned dim, current accent, done ok, failed error, skipped border; done panels drawn where they
+were solved), the mount position and the last solved field. Controls: catalogue search, centre
+(or the mount position), rows/cols, overlap, camera rotation ("Use last solution"), mosaic
+rotation, panel field (profile + the Sequence panel's ROI/bin, or the last plate solution), fit to
+object, start corner, estimate, visibility, save/load, and run/pause/abort/skip/redo/reset with a
+per-panel table and overall progress. The Sequence panel's LIGHT steps are the template shot at
+every panel; plans are saved under `<storage root>/mosaics/` unless saved elsewhere.
+
 ## Later phases
 
 2. Mount (Meade LX200 protocol: goto, sync, pulse guide) and plate solving (astrometry.net, then
@@ -178,7 +218,8 @@ or "sky at the simulated mount" (`mosaic --sim --sky`).
 3. Registration and stacking; live stacking.
 3. Registration and stacking; live stacking (done: see the core modules above).
 4. Mosaic planning, capture (goto + solve per panel) and assembly (reprojection onto a common
-   WCS, background matching, seam blending).
+   WCS, background matching, seam blending). Planning and capture done (see "Core modules
+   (phase 4)"); assembly to do.
 5. Planetary: lucky imaging (quality ranking, multi-point alignment, stacking, wavelets) and
    derotation of rotating planets.
 6. Guiding (drift from plate solving; ROI guiding with the main camera).
