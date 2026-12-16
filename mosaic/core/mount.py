@@ -16,6 +16,8 @@ hand box are marked "spec".
 from __future__ import annotations
 
 import datetime as _dt
+import math
+import random
 import threading
 import time
 
@@ -216,16 +218,37 @@ class SerialPort:
 
 
 class SimLX200Port:
-    """A simulated Autostar for tests and --sim: slews at a finite rate, keeps a sync offset."""
+    """A simulated Autostar for tests and --sim: slews at a finite rate, keeps a sync offset.
 
-    def __init__(self, slew_deg_s=3.0, lat=41.03, lon_east=28.95):
+    It also models where the telescope REALLY points (`true_radec()`, JNow), which a sky
+    simulator renders. Reported and true positions differ by:
+      * `pointing_error_deg` (ra, dec): a fixed error of the mount's pointing model, in axis
+        coordinates (an index error of each axis; the RA part is degrees of RA, not of sky);
+      * per-slew noise: a fresh normal error of `slew_noise_arcsec` (on the sky, each axis)
+        drawn at every goto;
+      * tracking drift: `drift_arcsec_min` (ra on the sky, dec) accumulating from the end of the
+        last slew or sync (a goto re-points with the model, so drift does not carry over).
+    A sync (:CM) makes the mount believe the true position IS the given one: the model error
+    becomes true - synced, noise and drift start over. With all three at zero (the default) the
+    true position equals the reported one.
+    """
+
+    def __init__(self, slew_deg_s=3.0, lat=41.03, lon_east=28.95, pointing_error_deg=(0.0, 0.0),
+                 slew_noise_arcsec=0.0, drift_arcsec_min=(0.0, 0.0), seed=None):
         self.timeout = 2
         self.ra, self.dec = 0.0, 90.0                # JNow, parked at the pole
         self.target = (0.0, 0.0)
         self.slew_deg_s = slew_deg_s
         self.lat, self.lon_east = lat, lon_east
+        self.model_error = [float(pointing_error_deg[0]), float(pointing_error_deg[1])]
+        self.slew_noise_arcsec = slew_noise_arcsec
+        self.drift_arcsec_min = tuple(drift_arcsec_min)
+        self._rng = random.Random(seed)
+        self._noise = (0.0, 0.0)                     # (ra on sky, dec) degrees, drawn per slew
+        self._settled = time.monotonic()             # drift accumulates from here
         self._slew = None                            # (start, from, to, duration)
         self._out = bytearray()
+        self._lock = threading.RLock()               # the camera simulator reads true_radec()
         self.pulses = []
         self.high_precision = False
         self.log = []
@@ -240,7 +263,21 @@ class SimLX200Port:
                 self._slew = None
         return self.ra, self.dec
 
+    def true_radec(self):
+        """Where the telescope really points now (JNow degrees)."""
+        with self._lock:
+            ra, dec = self._pos()
+            now = time.monotonic()
+            drift_min = 0.0 if self._slew else max(0.0, now - self._settled) / 60.0
+            d_sky_ra = self._noise[0] + self.drift_arcsec_min[0] / 3600.0 * drift_min
+            d_dec = self._noise[1] + self.drift_arcsec_min[1] / 3600.0 * drift_min
+            return _offset(ra, dec, self.model_error[0], self.model_error[1] + d_dec, d_sky_ra)
+
     def write(self, b):
+        with self._lock:
+            self._write(b)
+
+    def _write(self, b):
         cmd = b.decode("latin-1")
         self.log.append(cmd)
         out = self._out
@@ -282,15 +319,25 @@ class SimLX200Port:
             else:
                 cur = self._pos()
                 dist = astro.separation_deg(cur[0], cur[1], *self.target)
-                self._slew = (time.monotonic(), cur, self.target, dist / self.slew_deg_s)
+                dur = dist / self.slew_deg_s
+                self._slew = (time.monotonic(), cur, self.target, dur)
+                sigma = self.slew_noise_arcsec / 3600.0
+                self._noise = (self._rng.gauss(0, sigma), self._rng.gauss(0, sigma)) if sigma > 0 else (0.0, 0.0)
+                self._settled = time.monotonic() + dur
                 out += b"0"
         elif cmd == ":CM#":
+            true_ra, true_dec = self.true_radec()
             self._slew = None
             self.ra, self.dec = self.target
+            self.model_error = [((true_ra - self.ra + 180) % 360) - 180, true_dec - self.dec]
+            self._noise = (0.0, 0.0)
+            self._settled = time.monotonic()
             out += b"Coordinates     matched.        #"
         elif cmd == ":Q#":
             self._pos()
-            self._slew = None
+            if self._slew:
+                self._slew = None
+                self._settled = time.monotonic()
         elif cmd.startswith(":Mg"):
             d, ms = cmd[3], int(cmd[4:8])
             self.pulses.append((d, ms))
@@ -307,30 +354,49 @@ class SimLX200Port:
             pass   # unknown commands are ignored, like the hand box does
 
     def read(self, n):
-        r, self._out[:] = bytes(self._out[:n]), self._out[n:]
-        return r
+        with self._lock:
+            r, self._out[:] = bytes(self._out[:n]), self._out[n:]
+            return r
 
     def read_until(self, term):
-        i = self._out.find(term)
-        if i < 0:
-            r = bytes(self._out)
-            self._out.clear()
+        with self._lock:
+            i = self._out.find(term)
+            if i < 0:
+                r = bytes(self._out)
+                self._out.clear()
+                return r
+            r = bytes(self._out[:i + 1])
+            del self._out[:i + 1]
             return r
-        r = bytes(self._out[:i + 1])
-        del self._out[:i + 1]
-        return r
 
     def close(self):
         pass
+
+
+def _offset(ra, dec, d_ra_axis, d_dec, d_ra_sky):
+    """(ra, dec) moved by an RA-axis offset (degrees of RA), a Dec offset and an RA offset on
+    the sky (degrees of great circle at the resulting declination); past a pole the position
+    is folded back over it."""
+    dec2 = dec + d_dec
+    ra2 = ra + d_ra_axis
+    if dec2 > 90.0:
+        dec2, ra2 = 180.0 - dec2, ra2 + 180.0
+    elif dec2 < -90.0:
+        dec2, ra2 = -180.0 - dec2, ra2 + 180.0
+    c = math.cos(math.radians(dec2))
+    if c > 1e-6:
+        ra2 += d_ra_sky / c
+    return ra2 % 360.0, dec2
 
 
 class MountDevice:
     """Connects an LX200 controller to the event bus. Positions are published in J2000 (the
     frame of catalogues and plate solutions); conversion to JNow happens here, only."""
 
-    def __init__(self, bus, poll_s=1.0):
+    def __init__(self, bus, poll_s=1.0, sim_port_factory=None):
         self.bus = bus
         self.poll_s = poll_s
+        self.sim_port_factory = sim_port_factory or SimLX200Port   # what connect(sim=True) talks to
         self.lx = None
         self.port = None
         self.info = {}
@@ -345,7 +411,7 @@ class MountDevice:
     def connect(self, device=None, sim=False):
         if self.lx is not None:
             return
-        port = SimLX200Port() if sim else SerialPort(device)
+        port = self.sim_port_factory() if sim else SerialPort(device)
         lx = LX200(port)
         try:
             mode = lx.alignment_mode()
@@ -395,10 +461,16 @@ class MountDevice:
             except Exception as e:
                 self.bus.emit("mount.error", message=f"mount poll failed: {e}")
 
+    def read_position(self):
+        """Fresh (ra, dec) J2000 from the controller (the polled `position` may be a second old)."""
+        ra, dec = self.require().radec()
+        return astro.jnow_to_j2000(ra, dec, _dt.datetime.now(_dt.timezone.utc))
+
     # J2000 in, JNow to the controller
     def goto(self, ra_j2000, dec_j2000):
         ra, dec = astro.j2000_to_jnow(ra_j2000, dec_j2000, _dt.datetime.now(_dt.timezone.utc))
         self.require().goto(ra, dec)
+        self.bus.emit("mount.goto", ra=ra_j2000, dec=dec_j2000)   # polling can miss a short slew
         self.bus.log(f"slewing to {astro.hms(ra_j2000)} {astro.dms(dec_j2000)} (J2000)")
 
     def sync(self, ra_j2000, dec_j2000):

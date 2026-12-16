@@ -36,13 +36,15 @@ class CameraDevice:
     def connected(self):
         return self.cam is not None
 
-    def connect(self, sim=False, firmware=None, settings=None):
-        """Blocking (firmware upload can take a second): call from a worker thread in a GUI."""
+    def connect(self, sim=False, firmware=None, settings=None, transport_factory=None):
+        """Blocking (firmware upload can take a second): call from a worker thread in a GUI.
+        `transport_factory` overrides the one given to the constructor for this connection."""
         with self._lock:
             if self.cam is not None:
                 return
-            if self._factory is not None:
-                transport = self._factory()
+            factory = transport_factory or self._factory
+            if factory is not None:
+                transport = factory()
             elif sim:
                 from qhy178.sim import SimTransport
                 transport = SimTransport()
@@ -56,7 +58,8 @@ class CameraDevice:
                 cam.close()
                 raise
             self.cam = cam
-            self.sim = sim or type(transport).__name__ == "SimTransport"
+            from qhy178.sim import SimTransport
+            self.sim = sim or isinstance(transport, SimTransport)
             info = cam.info()
         self.bus.emit("camera.connected", info=info, sim=self.sim)
         self.bus.emit("camera.settings", settings=self.cam.s)

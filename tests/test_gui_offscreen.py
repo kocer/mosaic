@@ -167,3 +167,31 @@ def test_calibration_panel_builds_masters_from_sequence(window, tmp_path):
     panel.delete_selected(confirm=False)
     assert wait_for(lambda: panel.table.rowCount() == 2)
     assert len(ctx.calib_library.entries()) == 2
+
+
+@pytest.mark.parametrize("pa,flipped", [(0.0, False), (90.0, False), (0.0, True)])
+def test_solution_overlay_arrows(window, pa, flipped):
+    """N and E arrows point where the WCS says: PA(+y) = 0 means north is +y (down on screen,
+    rows increase downwards) and, not mirrored, east is -x."""
+    from mosaic.core.skysim import tan_header
+    from mosaic.core.solver import solution_from_header
+    v = window.viewer
+    img = np.zeros((400, 600), np.uint16)
+    v.show_frame(img)
+    assert wait_for(lambda: v.image is img)
+    sol = solution_from_header(tan_header(83.8, -5.4, 2.0, pa, 600, 400, flipped), (400, 600))
+    v.set_solution(sol)
+    assert v.overlay_visible
+    c = np.array([299.5, 199.5])
+    n = np.array([v.wcs_n.pos().x(), v.wcs_n.pos().y()]) - c
+    e = np.array([v.wcs_e.pos().x(), v.wcs_e.pos().y()]) - c
+    n, e = n / np.hypot(*n), e / np.hypot(*e)
+    want_n = {0.0: (0, 1), 90.0: (1, 0)}[pa]         # +y at PA 0; at PA 90 north is +x
+    assert n == pytest.approx(want_n, abs=1e-3)
+    # east is 90 deg from north: counter-clockwise on the sky seen from the ground
+    want_e = (-want_n[1], want_n[0]) if pa == 90.0 else (-1, 0)
+    if flipped:
+        want_e = (-want_e[0], -want_e[1])
+    assert e == pytest.approx(want_e, abs=1e-3)
+    v.show_frame(np.zeros((100, 100), np.uint16))    # another size: the overlay goes
+    assert wait_for(lambda: not v.overlay_visible)

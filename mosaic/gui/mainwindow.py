@@ -10,13 +10,16 @@ from .. import __version__
 from ..core.calibration import Library, LiveCalibration, MasterBuilder, StepTracker
 from ..core.camera import CameraDevice
 from ..core.events import Bus
-from ..core.mount import MountDevice
+from ..core.mount import MountDevice, SimLX200Port
+from ..core.pointing import Pointing, PointingBusy
 from ..core.library import Library as SessionLibrary
 from ..core.profile import Profile
 from ..core.sequence import Sequencer
+from ..core.skysim import Optics
+from ..core.solver import AstrometryNet
 from ..core.storage import Storage
 from . import theme
-from .bridge import QtBridge
+from .bridge import QtBridge, run_async
 from .panels.calibration import CalibrationPanel
 from .panels.camera import CameraPanel
 from .panels.log import LogPanel
@@ -35,7 +38,17 @@ class Context:
         self.bridge = QtBridge(self.bus)
         self.profile = Profile.load()
         self.device = CameraDevice(self.bus, transport_factory=transport_factory)
-        self.mount = MountDevice(self.bus)
+        # the simulated mount and the sky simulator share one telescope: the camera sees the
+        # sky where the simulated mount really points (its pointing model is off on purpose)
+        self.sim_mount_options = dict(pointing_error_deg=(0.5, -0.3), slew_noise_arcsec=5.0,
+                                      drift_arcsec_min=(1.0, 0.5))
+        self.sky_sim_options = {}            # extra SkySimTransport arguments (tests: time_scale)
+        self.sky_optics = Optics(focal_length_mm=400.0, rotation_deg=15.0)   # the simulated telescope
+        self._sim_mount = None
+        self._sky_catalogue = None
+        self.mount = MountDevice(self.bus, sim_port_factory=self.sim_mount)
+        self.solver = AstrometryNet()
+        self.pointing = Pointing(self.bus, self.device, self.mount, self.solver, self.profile)
         self.storage = Storage(self.profile)
         self.sequencer = Sequencer(self.bus, self.device, self.storage)
         self.calib_library = Library(lambda: self.profile.storage_root)
@@ -48,6 +61,23 @@ class Context:
         self.camera_panel = None
         self.window = None
 
+    def sim_mount(self) -> SimLX200Port:
+        if self._sim_mount is None:
+            self._sim_mount = SimLX200Port(**self.sim_mount_options)
+        return self._sim_mount
+
+    def sky_catalogue(self):
+        if self._sky_catalogue is None:
+            from ..core.skysim import StarCatalogue
+            self._sky_catalogue = StarCatalogue(self.solver.index_dir)
+        return self._sky_catalogue
+
+    def make_sky_transport(self):
+        """A camera transport showing the catalogue sky at the simulated mount's true pointing."""
+        from ..core.skysim import SkySimTransport
+        return SkySimTransport(self.sim_mount(), self.sky_optics, catalogue=self.sky_catalogue(),
+                               **self.sky_sim_options)
+
     def error(self, message):
         self.bus.log(message, "error")
         if self.window is not None:
@@ -55,10 +85,11 @@ class Context:
 
 
 class ProfileDialog(QtWidgets.QDialog):
-    def __init__(self, profile: Profile, parent=None):
+    def __init__(self, profile: Profile, parent=None, solved=None):
         super().__init__(parent)
         self.setWindowTitle("Equipment and site")
         self.p = profile
+        self.solved = solved
         f = QtWidgets.QFormLayout(self)
 
         def dspin(lo, hi, val, dec=1, suffix=""):
@@ -90,6 +121,14 @@ class ProfileDialog(QtWidgets.QDialog):
         f.addRow("Focal length", self.focal)
         f.addRow("Aperture", self.aperture)
         f.addRow("Image scale", self.scale)
+        self.use_solved_btn = None
+        if solved is not None:
+            fl = self.solved_focal_length()
+            self.use_solved_btn = QtWidgets.QPushButton(f"Use the solved scale as focal length ({fl:.0f} mm)")
+            self.use_solved_btn.setToolTip(f'last plate solution: {solved.solution.scale_arcsec:.3f}"/px at '
+                                           f"bin {solved.binning}x{solved.binning}, {profile.pixel_um:g} um pixels")
+            self.use_solved_btn.clicked.connect(lambda: self.focal.setValue(round(self.solved_focal_length())))
+            f.addRow("", self.use_solved_btn)
         f.addRow("Observer", self.observer)
         f.addRow("Latitude (N+)", self.lat)
         f.addRow("Longitude (E+)", self.lon)
@@ -101,6 +140,10 @@ class ProfileDialog(QtWidgets.QDialog):
         bb.rejected.connect(self.reject)
         f.addRow(bb)
         self._update_scale()
+
+    def solved_focal_length(self):
+        s = self.solved
+        return 206.264806 * self.p.pixel_um * s.binning / s.solution.scale_arcsec
 
     def _browse(self):
         d = QtWidgets.QFileDialog.getExistingDirectory(self, "Save frames in", self.root.text())
@@ -141,6 +184,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._fps_times = []
 
         self.viewer = Viewer()
+        self.viewer.set_overlay_color(ctx.colors["accent"])
         self.setCentralWidget(self.viewer)
         self.viewer.hovered.connect(self._hovered)
         self.viewer.stars_measured.connect(self._stars)
@@ -218,6 +262,16 @@ class MainWindow(QtWidgets.QMainWindow):
         stars.setCheckable(True)
         stars.setChecked(True)
         stars.toggled.connect(self._toggle_stars)
+        tb.addSeparator()
+        self.solve_action = tb.addAction("Solve")
+        self.solve_action.setShortcut("S")
+        self.solve_action.setToolTip("plate-solve the image in the viewer (S)")
+        self.solve_action.triggered.connect(self.solve_view)
+        self.overlay_action = tb.addAction("Solution overlay")
+        self.overlay_action.setCheckable(True)
+        self.overlay_action.setChecked(True)
+        self.overlay_action.setToolTip("centre RA/Dec and north/east arrows of the last plate solution")
+        self.overlay_action.toggled.connect(self.viewer.set_overlay_enabled)
 
     def _build_menus(self):
         m = self.menuBar()
@@ -255,7 +309,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # --- actions -----------------------------------------------------------------------------
     def set_night(self, on):
         self.ctx.colors = theme.apply(self.ctx.app, night=on)
-        self.viewer.set_night(on)
+        self.viewer.set_night(on, self.ctx.colors)
         self.calibration_panel.refresh()          # status colours come from ctx.colors
         self.sessions_panel.apply_theme()
         self.settings.setValue("night", on)
@@ -278,7 +332,7 @@ class MainWindow(QtWidgets.QMainWindow):
             docks[0].raise_()
 
     def edit_profile(self):
-        if ProfileDialog(self.ctx.profile, self).exec():
+        if ProfileDialog(self.ctx.profile, self, solved=self.ctx.pointing.last).exec():
             self.ctx.bus.log("equipment and site profile saved")
             self.ctx.bus.emit("calibration.library", entries=self.ctx.calib_library.entries())  # root may have moved
             self.sessions_panel.rescan()        # the storage root may have changed
@@ -290,12 +344,39 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         try:
             from ..core.fitsio import read_fits
-            img, _hdr = read_fits(path)
+            img, hdr = read_fits(path)
         except Exception as e:
             self.ctx.error(f"cannot open {path}: {e}")
             return
+        self.viewer.clear_solution()
+        try:
+            self._opened_binning = max(1, int(hdr.get("XBINNING", 1)))
+        except (TypeError, ValueError):
+            self._opened_binning = 1
         self.viewer.show_frame(img)
         self.statusBar().showMessage(path, 5000)
+
+    def solve_view(self):
+        """Plate-solve the image on screen (worker thread; solve-field runs as its own process)."""
+        img = self.viewer.image
+        if img is None:
+            self.ctx.error("nothing to solve: no image in the viewer")
+            return
+        frame = self.viewer.frame
+        binning = frame.settings.bin if frame is not None else getattr(self, "_opened_binning", 1)
+        self.statusBar().showMessage("solving...")
+        self.solve_action.setEnabled(False)
+
+        def failed(e):
+            self.solve_action.setEnabled(True)
+            if isinstance(e, PointingBusy):
+                self.ctx.error(str(e))
+            else:                                   # Pointing has logged it already
+                self.statusBar().showMessage(f"solve failed: {e}", 8000)
+        # the mount position is a hint for camera frames only: an opened file may show any sky
+        run_async(self.ctx.pointing.solve_image, img, binning=binning,
+                  settings=frame.settings if frame is not None else None, use_mount_hint=frame is not None,
+                  on_done=lambda _: self.solve_action.setEnabled(True), on_error=failed)
 
     def _toggle_stars(self, on):
         self.viewer.analyse = on
@@ -320,6 +401,13 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.viewer.show_frame(data["image"], data["frame"])
         elif topic in ("camera.disconnected", "live.state") and not data.get("running", False):
             self.fps_label.setText("")
+        elif topic == "pointing.solved":
+            self.viewer.set_solution(data["solution"])
+            self.statusBar().showMessage(f"solved: {data['solution'].describe()}", 15000)
+        elif topic == "pointing.state":
+            self.solve_action.setEnabled(not data["busy"])
+        elif topic == "mount.goto" or (topic == "mount.position" and data["slewing"]):
+            self.viewer.clear_solution()          # the overlay no longer describes the view
 
     def _hovered(self, v):
         if v is None:
@@ -339,6 +427,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("state", self.saveState())
         try:
+            self.ctx.pointing.abort()
             if self.ctx.sequencer.state != "idle":
                 self.ctx.sequencer.abort()
                 self.ctx.sequencer.wait(10)
@@ -349,5 +438,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.ctx.live_calibration.close()
         finally:
             self.ctx.library.close()
+            if self.ctx._sky_catalogue is not None:
+                self.ctx._sky_catalogue.close()
             self.ctx.bridge.close()
         e.accept()
