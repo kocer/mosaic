@@ -7,7 +7,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .storage import FRAME_TYPES
 
@@ -54,6 +54,7 @@ class Sequence:
     name: str = "sequence"
     target: str = ""
     steps: List[Step] = field(default_factory=list)
+    headers: Dict[str, object] = field(default_factory=dict)   # extra FITS keywords for every frame
 
     @property
     def frames_total(self):
@@ -79,7 +80,9 @@ class Sequence:
         raw = json.loads(text)
         known = {f.name for f in dataclasses.fields(Step)}
         steps = [Step(**{k: v for k, v in s.items() if k in known}) for s in raw.get("steps", [])]
-        return cls(name=raw.get("name", "sequence"), target=raw.get("target", ""), steps=steps)
+        return cls(name=raw.get("name", "sequence"), target=raw.get("target", ""), steps=steps,
+                   headers={k: tuple(v) if isinstance(v, list) else v       # (value, comment) pairs
+                            for k, v in (raw.get("headers") or {}).items()})
 
     def save(self, path):
         Path(path).write_text(self.to_json())
@@ -165,7 +168,7 @@ class Sequencer:
                             raise InterruptedError
                     frame = self.device.expose(self.OWNER, **(settings if fi == 0 else {}))
                     image = frame.array()
-                    path = self.storage.save(frame, image, step.frame_type, target)
+                    path = self.storage.save(frame, image, step.frame_type, target, extra=seq.headers or None)
                     done += 1
                     stats = {"min": int(image.min()), "max": int(image.max()), "mean": float(image.mean()),
                              "median": float(_median_sample(image))}
