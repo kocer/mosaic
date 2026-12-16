@@ -7,6 +7,7 @@ import numpy as np
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from .. import __version__
+from ..core.calibration import Library, LiveCalibration, MasterBuilder, StepTracker
 from ..core.camera import CameraDevice
 from ..core.events import Bus
 from ..core.profile import Profile
@@ -14,6 +15,7 @@ from ..core.sequence import Sequencer
 from ..core.storage import Storage
 from . import theme
 from .bridge import QtBridge
+from .panels.calibration import CalibrationPanel
 from .panels.camera import CameraPanel
 from .panels.log import LogPanel
 from .panels.sequence import SequencePanel
@@ -31,6 +33,10 @@ class Context:
         self.device = CameraDevice(self.bus, transport_factory=transport_factory)
         self.storage = Storage(self.profile)
         self.sequencer = Sequencer(self.bus, self.device, self.storage)
+        self.calib_library = Library(lambda: self.profile.storage_root)
+        self.calib_builder = MasterBuilder(self.bus, self.calib_library)
+        self.step_tracker = StepTracker(self.bus)
+        self.live_calibration = LiveCalibration(self.bus, self.calib_library)
         self.colors = theme.apply(app)
         self.camera_panel = None
         self.window = None
@@ -136,9 +142,13 @@ class MainWindow(QtWidgets.QMainWindow):
         ctx.camera_panel = self.camera_panel
         self.sequence_panel = SequencePanel(ctx)
         self.log_panel = LogPanel(ctx)
+        self.calibration_panel = CalibrationPanel(ctx)
         self.docks = {}
         self._dock("Camera", self.camera_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
         self._dock("Sequence", self.sequence_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
+        self._dock("Calibration", self.calibration_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
+        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Calibration"])
+        self.docks["Sequence"].raise_()
         self._dock("Log", self.log_panel, QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
 
         self.pix_label = QtWidgets.QLabel()
@@ -217,6 +227,8 @@ class MainWindow(QtWidgets.QMainWindow):
         t = m.addMenu("&Tools")
         pr = t.addAction("Equipment and site...")
         pr.triggered.connect(self.edit_profile)
+        bm = t.addAction("Build calibration master...")
+        bm.triggered.connect(lambda: self.calibration_panel.build_dialog())
         h = m.addMenu("&Help")
         ab = h.addAction("About")
         ab.triggered.connect(lambda: QtWidgets.QMessageBox.about(
@@ -226,20 +238,25 @@ class MainWindow(QtWidgets.QMainWindow):
     def set_night(self, on):
         self.ctx.colors = theme.apply(self.ctx.app, night=on)
         self.viewer.set_night(on)
+        self.calibration_panel.refresh()          # status colours come from ctx.colors
         self.settings.setValue("night", on)
 
     def reset_layout(self):
         for title, area in (("Camera", QtCore.Qt.DockWidgetArea.LeftDockWidgetArea),
                             ("Sequence", QtCore.Qt.DockWidgetArea.RightDockWidgetArea),
+                            ("Calibration", QtCore.Qt.DockWidgetArea.RightDockWidgetArea),
                             ("Log", QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)):
             d = self.docks[title]
             d.setFloating(False)
             d.show()
             self.addDockWidget(area, d)
+        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Calibration"])
+        self.docks["Sequence"].raise_()
 
     def edit_profile(self):
         if ProfileDialog(self.ctx.profile, self).exec():
             self.ctx.bus.log("equipment and site profile saved")
+            self.ctx.bus.emit("calibration.library", entries=self.ctx.calib_library.entries())  # root may have moved
 
     def open_fits(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open FITS", self.ctx.profile.storage_root,
@@ -264,13 +281,18 @@ class MainWindow(QtWidgets.QMainWindow):
     # --- events ------------------------------------------------------------------------------
     def on_event(self, topic, data):
         if topic == "camera.frame":
-            self.viewer.show_frame(data["image"], data["frame"])
+            # live frames are shown calibrated (calibration.frame) while that is switched on
+            if not (data["source"] == "live" and self.ctx.live_calibration.enabled):
+                self.viewer.show_frame(data["image"], data["frame"])
             now = time.monotonic()
             self._fps_times = [t for t in self._fps_times if now - t < 2] + [now]
             if len(self._fps_times) > 1:
                 fps = (len(self._fps_times) - 1) / (self._fps_times[-1] - self._fps_times[0])
                 f = data["frame"]
                 self.fps_label.setText(f"{data['source']}  {fps:.1f} fps  exp {f.exposure_us / 1e3:.1f} ms  ")
+        elif topic == "calibration.frame":
+            if self.ctx.live_calibration.enabled:
+                self.viewer.show_frame(data["image"], data["frame"])
         elif topic in ("camera.disconnected", "live.state") and not data.get("running", False):
             self.fps_label.setText("")
 
@@ -296,6 +318,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.ctx.sequencer.abort()
                 self.ctx.sequencer.wait(10)
             self.ctx.device.disconnect()
+            self.ctx.calib_builder.cancel()
+            self.ctx.calib_builder.wait(10)
+            self.ctx.live_calibration.close()
         finally:
             self.ctx.bridge.close()
         e.accept()

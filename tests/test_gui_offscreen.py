@@ -72,3 +72,78 @@ def test_connect_live_sequence(window, tmp_path):
     QtTest.QTest.qWait(100)
     cam.connect_btn.click()
     assert wait_for(lambda: not ctx.device.connected)
+
+
+def test_calibration_panel_builds_masters_from_sequence(window, tmp_path):
+    from mosaic.core.sequence import Step
+    from mosaic.gui.panels.calibration import STATUS_COL
+    from mosaic.gui.panels.camera import ROI_PRESETS
+    ctx = window.ctx
+    panel = window.calibration_panel
+    assert "Calibration" in window.docks
+    window.camera_panel.connect_btn.click()
+    assert wait_for(lambda: ctx.device.connected), "did not connect"
+
+    roi = ROI_PRESETS[3][1]                                    # 320x240 centre
+    sp = window.sequence_panel
+    sp.target.setText("flats")
+    sp.table.setRowCount(0)
+    for kind, exp in (("BIAS", 0.001), ("DARK", 0.02), ("FLAT", 0.02)):
+        sp.add_step(Step(kind, count=3, exposure_s=exp, gain=20, offset=5, roi=roi))
+    sp.run_btn.click()
+    assert wait_for(lambda: ctx.sequencer.state == "idle" and sp.progress.value() == 9, 30), sp.info.text()
+    assert wait_for(lambda: not panel.step_box.isHidden() and "+2 more" in panel.step_label.text())
+    assert panel.step_label.text().startswith("BIAS step finished: 3 frames")
+
+    for kind in ("BIAS", "DARK", "FLAT"):                      # "Build master now", oldest step first
+        assert panel.step_label.text().startswith(kind)
+        panel.step_btn.click()
+        assert wait_for(lambda: "master" in panel.build_info.text() and "building" not in panel.build_info.text(), 60)
+        assert "built from 3 frames" in panel.build_info.text(), panel.build_info.text()
+    assert panel.step_box.isHidden()
+
+    lib = ctx.calib_library
+    assert str(lib.root).startswith(str(tmp_path / "frames"))
+    entries = lib.entries()
+    assert sorted(e["type"] for e in entries) == ["BIAS", "DARK", "FLAT"]
+    flat = next(e for e in entries if e["type"] == "FLAT")
+    assert flat["subtracted"]["type"] == "BIAS"                # the flat used the bias built just before
+    assert panel.table.rowCount() == 3
+    types = [panel.table.item(r, 0).text() for r in range(3)]
+    assert types == ["BIAS", "DARK", "FLAT"]
+    assert panel.table.item(0, 7).text() == "3" and panel.table.item(0, 6).text().startswith("320x240")
+
+    # camera at the sequence's settings: the dark (which contains the bias) and the flat match
+    cam = window.camera_panel
+    cam.roi.setCurrentIndex(3)
+    cam.gain.setValue(20)
+    cam.offset.setValue(5)
+    cam.exposure.setValue(0.02)
+    assert wait_for(lambda: ctx.device.settings.exposure_us == 20000 and ctx.device.settings.gain == 20)
+    # the sensor's actual exposure (header EXPTIME) is 0.01995 s for 0.02 requested: within the 1% tolerance
+    assert wait_for(lambda: "(dark 0.0199" in panel.match_label.text() and "/ flat" in panel.match_label.text()), \
+        panel.match_label.text()
+    status = {panel.table.item(r, 0).text(): panel.table.item(r, STATUS_COL).text() for r in range(3)}
+    assert status["DARK"].startswith("used") and status["FLAT"].startswith("used"), status
+    assert status["BIAS"] == "matches; not needed: the dark used contains the bias", status
+
+    cam.gain.setValue(21)                                      # now nothing matches, and the panel says why
+    assert wait_for(lambda: "gain 20 != 21" in panel.table.item(1, STATUS_COL).text()), panel.table.item(1, STATUS_COL).text()
+    cam.gain.setValue(20)
+    assert wait_for(lambda: ctx.device.settings.gain == 20)
+
+    n_raw = len(list((tmp_path / "frames").rglob("*.fits")))
+    panel.apply_live.setChecked(True)
+    cam.live_btn.click()
+    assert wait_for(lambda: window.viewer.image is not None and window.viewer.image.dtype == np.float32
+                    and window.viewer.image.shape == (240, 320), 20)
+    panel.apply_live.setChecked(False)
+    assert wait_for(lambda: window.viewer.image.dtype == np.uint16, 20)
+    cam.live_btn.click()
+    assert wait_for(lambda: not ctx.device.live)
+    assert len(list((tmp_path / "frames").rglob("*.fits"))) == n_raw   # display only: nothing saved
+
+    panel.table.selectRow(0)
+    panel.delete_selected(confirm=False)
+    assert wait_for(lambda: panel.table.rowCount() == 2)
+    assert len(ctx.calib_library.entries()) == 2
