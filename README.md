@@ -2,8 +2,8 @@
 
 Astro-imaging application for the **QHY5III178M** camera, built on the open
 [qhy178](https://github.com/kocer/qhy178-open) driver (no vendor SDK). It covers capture,
-calibration, frame grading, plate solving, mount control, stacking and multi-panel mosaics
-in one PyQt6 program.
+calibration, frame grading, plate solving, mount control, stacking, multi-panel mosaics and
+planetary imaging in one PyQt6 program.
 
 **Status: early, simulator-tested.** Every feature runs end to end against simulators (a
 protocol-level camera simulator from the driver, a simulated LX200 mount, and a sky simulator
@@ -25,6 +25,7 @@ Not affiliated with or endorsed by QHYCCD or Meade.
 | Plate solving | Local astrometry.net with hints from the profile and the mount, falling back to blind; field rotation and image scale; centre-on-target loop (goto, solve, correct) |
 | Stacking | Star-triangle registration with RANSAC, OpenCV warping, calibrated and normalised weighted stacking (average, median, kappa-sigma, winsorized), live stacking during a sequence |
 | Mosaics | Panel layout on the tangent plane (overlap measured on the sky), auto-size to an object, resumable panel-by-panel capture with centring; assembly by reprojection onto one TAN frame with background matching and feathered blending |
+| Planetary | SER recording with an automatic ROI around the planet and dropped-frame report; lucky imaging (quality ranking, sub-pixel global and multi-point alignment, stacking) streamed through memory-mapped videos in worker processes; wavelet and Richardson-Lucy sharpening with live preview; derotation of Jupiter, Saturn and Mars from a built-in ephemeris |
 
 Measured on simulated data: plate solving 1 s with hints, 12 s blind; centring from a 0.5 deg
 pointing error to < 10" in 2 iterations; mosaic assembly places stars within 0.01 px and

@@ -31,9 +31,9 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `camera.connected` | `info` (dict), `sim` (bool) | CameraDevice |
 | `camera.disconnected` | `reason` (str or None) | CameraDevice |
 | `camera.settings` | `settings` (qhy178.Settings) | CameraDevice |
-| `camera.frame` | `frame` (qhy178.Frame), `image` (ndarray), `source` ("live", "sequence" or "pointing") | CameraDevice / Sequencer / Pointing |
+| `camera.frame` | `frame` (qhy178.Frame), `image` (ndarray), `source` ("live", "sequence", "pointing" or "planetary") | CameraDevice / Sequencer / Pointing / PlanetaryRecorder (at most `preview_fps` while recording) |
 | `camera.error` | `message` | CameraDevice |
-| `camera.owner` | `owner` (token str or None: "live", "pointing", "sequence:<n>"), `previous` (str or None); every change of the camera's owner | CameraDevice |
+| `camera.owner` | `owner` (token str or None: "live", "pointing", "sequence:<n>", "planetary:<n>"), `previous` (str or None); every change of the camera's owner | CameraDevice |
 | `live.state` | `running` (bool) | CameraDevice |
 | `sequence.state` | `state` ("idle", "running", "paused", "stopping"), `sequence` | Sequencer |
 | `sequence.progress` | `step_index`, `frame_index`, `step_count`, `frames_done`, `frames_total`, `eta_s` | Sequencer |
@@ -70,6 +70,10 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `assembly.state` | `state` ("running", "done", "failed", "cancelled"), `message`, `record` (dict or None), `image` (float32 mosaic for display, binned to at most 16 MP, or None) | AssemblyRunner |
 | `assembly.progress` | `fraction` (0..1), `message` | AssemblyRunner |
 | `assembly.panels` | `panels` (list of {`path`, `wcs_source` ("header" or "solved"), `xi`, `eta`: outline in degrees east/north of the centre}), `outline` ({`xi`, `eta`} of the output frame), `shape`, `wcs` (output TAN keywords), `centre` (ra, dec); once every panel has a WCS | AssemblyRunner |
+| `planetary.state` | `state` ("running", "done", "failed", "cancelled"), `message`, `record` (dict or None), `image` (float32 stack or None) | PlanetaryRunner |
+| `planetary.progress` | `fraction` (0..1), `message` | PlanetaryRunner |
+| `planetary.record` | `state` ("running", "done", "failed", "cancelled": stopped), `message`, `path` (the SER), `stats` (dict: `frames`, `seconds`, `fps`, `frame_period_s`, `expected_frames`, `dropped`, `sequence_gaps`, `missing`, `resyncs`, `width`, `height`, `ephemeris`, ...; None while running) | PlanetaryRecorder |
+| `planetary.record_progress` | `frames`, `elapsed_s`, `fps`, `dropped`, `total_frames` (limit or None), `duration_s` (limit or None); at most 4 a second | PlanetaryRecorder |
 | `log` | `level` ("info", "warning", "error"), `message` | anyone |
 
 ## Core modules (phase 1)
@@ -87,7 +91,12 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   under way. An `abort(owner)` is never lost to timing: it stays pending until the owner
   releases the camera (its next `expose` raises `StreamError("aborted")` at once) and a snap
   in flight is aborted again until it gives up (the driver only interrupts a snap that is
-  already waiting for its frame).
+  already waiting for its frame). `open_stream(owner, queue_bytes, **settings)` gives the owner
+  the driver's continuous stream (`start()` + `get()`: every frame, in order) as a
+  `FrameStream` iterator (a context manager; closing stops the stream and restores the
+  driver's queue size); the same ownership and abort rules apply to each `next()`, and it
+  counts the frames the driver dropped because the reader fell behind, gaps in the frame
+  numbers and stream resyncs.
 * `core/storage.py`: observing-night folders, file-name templates, FITS headers (standard keys
   used by Siril/PixInsight/ASTAP: `IMAGETYP`, `OBJECT`, `EXPTIME`, `GAIN`, `OFFSET`,
   `XBINNING`, `FOCALLEN`, `APTDIA`, `XPIXSZ`, `SITELAT`, `SITELONG`, `DATE-OBS`, ...). File
@@ -219,6 +228,61 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   `export_preview` writes a 16-bit stretched PNG/TIFF. `AssemblyRunner` runs one assembly at a
   time from a thread with progress and cancel.
 
+## Core modules (phase 5: planets)
+
+* `core/ser.py`: `SerReader`, SER video through a read-only memory map (header 178 bytes
+  "LUCAM-RECORDER", mono 8/16-bit, 16-bit samples little-endian as qhy178.io.SerWriter,
+  FireCapture and SharpCap write them, optional int64 timestamp trailer; Bayer files read as raw
+  mono, colour refused). A file cut short before `close()` (header count behind, no trailer)
+  is read with all its whole frames (`recovered`).
+* `core/planetary.py`: lucky imaging of a SER (`process_ser`, `PlanetaryRunner`). Passes over
+  the memory-mapped video in `spawn` worker processes, a chunk of frames per task, so memory
+  does not grow with the video: scan (planet detection: smoothed threshold at 25% of the peak,
+  largest component, binary centroid, least-squares circle through the limb when the disc is cut
+  by the frame edge; quality: mean squared Laplacian over the disc / disc signal^2, so haze does
+  not change it), selection (no planet, radius off by > 15%, signal < 40% of the median:
+  rejected with a reason; best `keep_percent` or `keep_frames` kept), reference (best frames
+  registered by FFT cross-correlation refined by an upsampled DFT to 1/20 px, averaged twice),
+  global alignment (same registration of every kept frame), multi-point alignment (AP grid on
+  the disc where the reference has structure; per AP and frame normalised cross-correlation
+  within +-search px with a parabolic sub-pixel peak, outliers against the neighbours dropped;
+  the mean shift of every AP over all frames, the reference's own seeing distortion, taken
+  off), stacking (each frame resampled once with global offset + smooth shift field: normalised
+  Gaussian convolution on the AP grid and a cubic spline; mean, optionally brightness
+  normalised; optional second pass with kappa-sigma clipping). Output: float32 FITS (DATE-OBS,
+  DATE-AVG = mean time of the frames stacked, DATE-END, NCOMBINE, APSIZE, PLANCX/PLANCY/PLANRAD,
+  ...) and a JSON record (rejections, per-frame quality and offsets, timing and throughput).
+  Measured (tests/bench_planetary.py, 3000 frames 640x480 8-bit, 4 workers): scan 1800 fps,
+  global alignment 680 fps, AP measurement 370 fps, stacking 340 fps; 7.8 s for 3000 frames at
+  25% kept (about 52 s for 20 000 frames), 360 MB of anonymous memory over all processes.
+* `core/sharpen.py`: a-trous B3-spline wavelets (6 layers, per-layer gain and soft-threshold
+  denoise in units of the layer's MAD noise), Richardson-Lucy with a Gaussian PSF, export as
+  float32 FITS and 16-bit PNG/TIFF (linear from the sky to the 99.99th percentile).
+* `core/ephemeris.py`: Jupiter, Saturn and Mars from the JPL Keplerian elements (1800-2050) with
+  light time and the IAU WGCCRE pole and prime meridian: RA/Dec, distance, diameter, pole
+  position angle P (J2000 north and of date), sub-Earth latitude D_E, central meridian, phase
+  angle; rotation rates (Jupiter System II 9h55m40.6s, Saturn 10h33m38s, Mars 24h37m22.7s).
+  Accuracy against astropy's independent ephemeris and Meeus' worked examples: P and D_E within
+  0.04 deg, positions within 6' (Mars 1.6').
+* `core/derotation.py`: `DiscGeometry` (centre, equatorial radius, flattening, pole angle in the
+  image, mirroring, D_E; `from_sky` takes a plate solution's rotation), closed-form orthographic
+  projection of the spheroid both ways, `measure_geometry` (limb points at the steepest radial
+  descent, circle fit in the pole frame scaled by the outline's axis ratio), `derotate` (each
+  output pixel on the disc to latitude/longitude, turned by the rotation between the image and
+  the reference time, back to the source pixel; limb-darkening correction from a fitted linear
+  law) and `combine` (weighted mean of the derotated images with weights falling to 0 as the
+  source point nears the limb, blended into the plain mean where no image saw a point well and
+  along the output's limb; one common radius; off the disc nothing turns).
+* `core/planetcapture.py`: `roi_for_planet` (ROI centred on the planet found in a frame of any
+  ROI/binning, sized from its diameter plus drift margin, on the driver's 4-px grid) and
+  `PlanetaryRecorder` (`snap_roi`: one full-sensor frame under its own owner token; `start`:
+  holds the camera as "planetary:<n>", applies ROI/bits/exposure/gain, records the stream
+  through `CameraDevice.open_stream` into a SER with mid-exposure UTC timestamps until the
+  duration or frame count or `stop()`; reports frames, fps, dropped (driver queue), sequence
+  gaps, frames missing against the programmed frame period, resyncs; a JSON sidecar
+  `<video>.ser.json` with target, settings, ephemeris and these numbers). Videos go to
+  `<storage root>/<night>/<target>/SER/`.
+
 ## GUI (phase 1)
 
 Main window with dockable, persistent panels: image viewer (pyqtgraph: GPU LUT, histogram and
@@ -264,6 +328,21 @@ rotation / north up, background matching, blending and feather width, interpolat
 run with progress and cancel; the result in the viewer with its WCS as the solution overlay; a
 16-bit stretched PNG/TIFF preview export.
 
+Phase 5 additions: the Planetary panel (Tools > Planetary..., tabbed with the right-hand panels)
+with three tabs. Record: target (Jupiter, Saturn, Mars with their ephemeris and expected disc
+size from the profile's focal length, or any name), exposure, gain, 8/16-bit, "Find planet"
+(the live frame if live view runs, else one full-sensor exposure) setting a ROI around it,
+duration or frame count, record/stop with progress, fps and dropped frames, "Stack this video".
+Stack: SER file, keep %, alignment-point size (automatic, global only, 24-128 px), sigma
+clipping; run with progress and cancel (stack saved under `<storage root>/planetary/`); six
+wavelet gain sliders with per-layer denoise and Richardson-Lucy iterations/sigma with a live
+preview in the viewer (computed off the GUI thread, newest request wins); save as FITS + 16-bit
+PNG/TIFF; "Add to derotation". Derotate: planet, stacks with their times (DATE-AVG) and
+editable weights and the rotation each will get, orientation (north on screen + mirrored, or
+from the last plate solution), reference time (weighted mean or chosen), combine, save. The
+Record controls follow `camera.owner`, the camera connection and `mosaic.state`; colours come
+only from the theme.
+
 ## Later phases
 
 2. Mount (Meade LX200 protocol: goto, sync, pulse guide) and plate solving (astrometry.net, then
@@ -276,5 +355,5 @@ run with progress and cancel; the result in the viewer with its WCS as the solut
    (phase 4)"); assembly to do.
    WCS, background matching, seam blending). Assembly done: see "Core modules (phase 4)".
 5. Planetary: lucky imaging (quality ranking, multi-point alignment, stacking, wavelets) and
-   derotation of rotating planets.
+   derotation of rotating planets. Done: see "Core modules (phase 5)".
 6. Guiding (drift from plate solving; ROI guiding with the main camera).
