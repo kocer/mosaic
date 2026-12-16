@@ -1,0 +1,193 @@
+"""Mount panel: connect, position, goto/sync by coordinates, stop, time/site upload."""
+from __future__ import annotations
+
+import datetime as _dt
+import glob
+import os
+import re
+
+from PyQt6 import QtCore, QtWidgets
+
+from ...core import astro
+from ..bridge import run_async
+
+_SEX = re.compile(r"^\s*([+-]?)\s*(\d+(?:\.\d*)?)(?:[\s:hd°*]+(\d+(?:\.\d*)?))?(?:[\s:m'′]+(\d+(?:\.\d*)?))?[\s\"s″]*$")
+
+
+def parse_sexagesimal(text: str) -> float:
+    """'05 35 17.3', '5:35:17', '5h35m17s', '-5 23 28', '83.82' -> float (in the input's unit)."""
+    m = _SEX.match(text)
+    if not m:
+        raise ValueError(f"cannot read {text!r}")
+    sign = -1.0 if m.group(1) == "-" else 1.0
+    a, b, c = (float(g) if g else 0.0 for g in m.group(2, 3, 4))
+    return sign * (a + b / 60 + c / 3600)
+
+
+def serial_ports():
+    if os.name == "nt":
+        return [f"COM{i}" for i in range(1, 21)]
+    byid = sorted(glob.glob("/dev/serial/by-id/*"))
+    return byid + sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
+
+
+class MountPanel(QtWidgets.QWidget):
+    def __init__(self, ctx, parent=None):
+        super().__init__(parent)
+        self.ctx = ctx
+        self.mount = ctx.mount
+        self.port = QtWidgets.QComboBox()
+        self.port.setEditable(True)
+        self.port.addItems(serial_ports())
+        self.port.addItem("Simulated mount")
+        refresh = QtWidgets.QPushButton("↻")
+        refresh.setFixedWidth(28)
+        refresh.setToolTip("rescan serial ports")
+        refresh.clicked.connect(self._rescan)
+        self.connect_btn = QtWidgets.QPushButton("Connect")
+        self.connect_btn.setObjectName("primary")
+        self.connect_btn.clicked.connect(self.toggle_connect)
+        self.status = QtWidgets.QLabel("not connected")
+        self.status.setObjectName("value")
+        self.status.setWordWrap(True)
+
+        self.pos_ra = QtWidgets.QLabel("-")
+        self.pos_dec = QtWidgets.QLabel("-")
+        self.pos_altaz = QtWidgets.QLabel("-")
+        for w in (self.pos_ra, self.pos_dec):
+            w.setObjectName("value")
+        self.slewing = QtWidgets.QLabel("")
+        self.slewing.setObjectName("warn")
+
+        self.ra_in = QtWidgets.QLineEdit()
+        self.ra_in.setPlaceholderText("RA  05 35 17.3  or  83.82 (deg), J2000")
+        self.dec_in = QtWidgets.QLineEdit()
+        self.dec_in.setPlaceholderText("Dec  -05 23 28")
+        self.goto_btn = QtWidgets.QPushButton("Goto")
+        self.goto_btn.clicked.connect(self.goto)
+        self.sync_btn = QtWidgets.QPushButton("Sync")
+        self.sync_btn.setToolTip("tell the mount it is pointing at these coordinates")
+        self.sync_btn.clicked.connect(self.sync)
+        self.stop_btn = QtWidgets.QPushButton("STOP")
+        self.stop_btn.clicked.connect(self.stop)
+        self.time_btn = QtWidgets.QPushButton("Send time and site")
+        self.time_btn.setToolTip("upload this computer's time, date and the profile's site to the hand box")
+        self.time_btn.clicked.connect(self.send_time)
+
+        conn = QtWidgets.QGroupBox("Connection")
+        cl = QtWidgets.QGridLayout(conn)
+        cl.addWidget(self.port, 0, 0)
+        cl.addWidget(refresh, 0, 1)
+        cl.addWidget(self.connect_btn, 0, 2)
+        cl.addWidget(self.status, 1, 0, 1, 3)
+        pos = QtWidgets.QGroupBox("Position (J2000)")
+        pl = QtWidgets.QFormLayout(pos)
+        pl.addRow("RA", self.pos_ra)
+        pl.addRow("Dec", self.pos_dec)
+        pl.addRow("Alt / Az", self.pos_altaz)
+        pl.addRow("", self.slewing)
+        tgt = QtWidgets.QGroupBox("Target")
+        tl = QtWidgets.QGridLayout(tgt)
+        tl.addWidget(self.ra_in, 0, 0, 1, 2)
+        tl.addWidget(self.dec_in, 1, 0, 1, 2)
+        tl.addWidget(self.goto_btn, 2, 0)
+        tl.addWidget(self.sync_btn, 2, 1)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(conn)
+        lay.addWidget(pos)
+        lay.addWidget(tgt)
+        lay.addWidget(self.stop_btn)
+        lay.addWidget(self.time_btn)
+        lay.addStretch()
+        ctx.bridge.event.connect(self.on_event)
+        self._set_connected(False)
+
+    def _rescan(self):
+        cur = self.port.currentText()
+        self.port.clear()
+        self.port.addItems(serial_ports())
+        self.port.addItem("Simulated mount")
+        self.port.setCurrentText(cur)
+
+    def _set_connected(self, on):
+        self.connect_btn.setText("Disconnect" if on else "Connect")
+        self.connect_btn.setEnabled(True)
+        self.port.setEnabled(not on)
+        for w in (self.goto_btn, self.sync_btn, self.stop_btn, self.time_btn, self.ra_in, self.dec_in):
+            w.setEnabled(on)
+        if not on:
+            for w in (self.pos_ra, self.pos_dec, self.pos_altaz):
+                w.setText("-")
+            self.slewing.setText("")
+
+    def toggle_connect(self):
+        self.connect_btn.setEnabled(False)
+        if self.mount.connected:
+            run_async(self.mount.disconnect, on_error=lambda e: self.ctx.error(f"mount: {e}"))
+            return
+        sim = self.port.currentText() == "Simulated mount"
+        self.status.setText("connecting...")
+        run_async(self.mount.connect, None if sim else self.port.currentText(), sim=sim,
+                  on_error=self._failed)
+
+    def _failed(self, e):
+        self.status.setText("not connected")
+        self._set_connected(False)
+        self.ctx.error(f"mount: {e}")
+
+    def _target(self):
+        ra = parse_sexagesimal(self.ra_in.text())
+        dec = parse_sexagesimal(self.dec_in.text())
+        t = self.ra_in.text().strip()
+        if any(c in t for c in ": hms"):
+            ra *= 15.0                    # sexagesimal RA is in hours; a plain number is degrees
+        if not 0 <= ra < 360 or not -90 <= dec <= 90:
+            raise ValueError("coordinates out of range")
+        return ra, dec
+
+    def goto(self):
+        try:
+            ra, dec = self._target()
+        except ValueError as e:
+            self.ctx.error(str(e))
+            return
+        run_async(self.mount.goto, ra, dec, on_error=lambda e: self.ctx.error(f"goto: {e}"))
+
+    def sync(self):
+        try:
+            ra, dec = self._target()
+        except ValueError as e:
+            self.ctx.error(str(e))
+            return
+        if QtWidgets.QMessageBox.question(self, "Sync", f"Tell the mount it points at {astro.hms(ra)} {astro.dms(dec)}?") \
+                == QtWidgets.QMessageBox.StandardButton.Yes:
+            run_async(self.mount.sync, ra, dec, on_error=lambda e: self.ctx.error(f"sync: {e}"))
+
+    def stop(self):
+        if self.mount.connected:
+            run_async(self.mount.stop, on_error=lambda e: self.ctx.error(f"stop: {e}"))
+
+    def send_time(self):
+        p = self.ctx.profile
+        run_async(self.mount.set_time_and_site, p.site_lat_deg, p.site_lon_deg,
+                  on_error=lambda e: self.ctx.error(f"time/site: {e}"))
+
+    def on_event(self, topic, data):
+        if topic == "mount.connected":
+            i = data["info"]
+            self.status.setText(f"{i['product']} {i['firmware']} ({i['mode']})" + ("  [sim]" if i.get("sim") else ""))
+            self._set_connected(True)
+        elif topic == "mount.disconnected":
+            self.status.setText("not connected")
+            self._set_connected(False)
+        elif topic == "mount.position":
+            self.pos_ra.setText(astro.hms(data["ra"]))
+            self.pos_dec.setText(astro.dms(data["dec"]))
+            self.slewing.setText("slewing..." if data["slewing"] else "")
+            p = self.ctx.profile
+            if p.site_lat_deg is not None and p.site_lon_deg is not None:
+                alt, az = astro.altaz(data["ra_jnow"], data["dec_jnow"], _dt.datetime.now(_dt.timezone.utc),
+                                      p.site_lat_deg, p.site_lon_deg)
+                self.pos_altaz.setText(f"{alt:+.1f}° / {az:.1f}°")
+            else:
+                self.pos_altaz.setText("set the site in Equipment and site")

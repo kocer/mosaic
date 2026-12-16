@@ -9,6 +9,7 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 from .. import __version__
 from ..core.camera import CameraDevice
 from ..core.events import Bus
+from ..core.mount import MountDevice
 from ..core.profile import Profile
 from ..core.sequence import Sequencer
 from ..core.storage import Storage
@@ -16,6 +17,7 @@ from . import theme
 from .bridge import QtBridge
 from .panels.camera import CameraPanel
 from .panels.log import LogPanel
+from .panels.mount import MountPanel
 from .panels.sequence import SequencePanel
 from .viewer import STRETCHES, Viewer
 
@@ -29,6 +31,7 @@ class Context:
         self.bridge = QtBridge(self.bus)
         self.profile = Profile.load()
         self.device = CameraDevice(self.bus, transport_factory=transport_factory)
+        self.mount = MountDevice(self.bus)
         self.storage = Storage(self.profile)
         self.sequencer = Sequencer(self.bus, self.device, self.storage)
         self.colors = theme.apply(app)
@@ -136,8 +139,12 @@ class MainWindow(QtWidgets.QMainWindow):
         ctx.camera_panel = self.camera_panel
         self.sequence_panel = SequencePanel(ctx)
         self.log_panel = LogPanel(ctx)
+        self.mount_panel = MountPanel(ctx)
         self.docks = {}
         self._dock("Camera", self.camera_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
+        self._dock("Mount", self.mount_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.tabifyDockWidget(self.docks["Camera"], self.docks["Mount"])
+        self.docks["Camera"].raise_()
         self._dock("Sequence", self.sequence_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
         self._dock("Log", self.log_panel, QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
 
@@ -296,6 +303,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.ctx.sequencer.abort()
                 self.ctx.sequencer.wait(10)
             self.ctx.device.disconnect()
+            self.ctx.mount.disconnect()
         finally:
             self.ctx.bridge.close()
         e.accept()

@@ -72,3 +72,21 @@ def test_connect_live_sequence(window, tmp_path):
     QtTest.QTest.qWait(100)
     cam.connect_btn.click()
     assert wait_for(lambda: not ctx.device.connected)
+
+
+def test_mount_panel_goto_on_sim(window):
+    from mosaic.gui.panels.mount import parse_sexagesimal
+    assert parse_sexagesimal("05 35 17.3") == pytest.approx(5 + 35 / 60 + 17.3 / 3600)
+    assert parse_sexagesimal("-5:23:28") == pytest.approx(-(5 + 23 / 60 + 28 / 3600))
+    mp = window.mount_panel
+    mp.port.setCurrentText("Simulated mount")
+    mp.connect_btn.click()
+    assert wait_for(lambda: window.ctx.mount.connected)
+    window.ctx.mount.port.slew_deg_s = 500
+    mp.ra_in.setText("05 35 17.3")
+    mp.dec_in.setText("-05 23 28")
+    mp.goto_btn.click()
+    assert wait_for(lambda: mp.pos_ra.text().startswith("05h35m"), 10), mp.pos_ra.text()
+    assert mp.pos_dec.text().startswith("-05°23'")
+    mp.connect_btn.click()
+    assert wait_for(lambda: not window.ctx.mount.connected)
