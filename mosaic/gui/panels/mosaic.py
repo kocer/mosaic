@@ -145,7 +145,12 @@ class SkyMap(pg.PlotWidget):
             self.removeItem(it)
         self._panel_items = []
         c = self.colors
+        crowded = len(items) > 16          # small panels: route number only, small font
+        font = QtGui.QFont()
+        font.setPointSizeF(7.0 if crowded else 9.0)
         for corners, label, state in items:
+            if crowded:
+                label = label.split("\n")[0]
             poly = self._polygon(corners)
             if poly is None:
                 continue
@@ -160,6 +165,7 @@ class SkyMap(pg.PlotWidget):
             self.addItem(item)
             ctr = poly.boundingRect().center()
             ti = pg.TextItem(label, anchor=(0.5, 0.5), color=c.get("text", "#d7dae0") if state == "planned" else col)
+            ti.setFont(font)
             ti.setPos(ctr.x(), ctr.y())
             ti.setZValue(11)
             self.addItem(ti)
@@ -535,8 +541,9 @@ class MosaicPanel(QtWidgets.QWidget):
             m.set_objects(self._objects_near(plan.ra, plan.dec, radius))
             m.set_stars(*(self._star_data or (None, None, None)))
             self._refresh_stars()
-            m.getPlotItem().getViewBox().setRange(xRange=(-radius / 1.4, radius / 1.4),
-                                                   yRange=(-radius / 1.4, radius / 1.4))
+            ex, ey = plan.extent_deg
+            pad = 0.6 * max(ex, ey) + 0.2      # the plan fills most of the map
+            m.getPlotItem().getViewBox().setRange(xRange=(-pad, pad), yRange=(-pad, pad))
         self.redraw_panels()
         pos = self.ctx.mount.position
         m.set_mount(*(pos[:2] if pos else (None, None)))
