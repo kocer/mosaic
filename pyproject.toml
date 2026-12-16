@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mosaic-astro"
+version = "0.1.0"
+description = "Astro imaging for the QHY5III178: capture, calibration, plate solving, stacking, mosaics"
+readme = "README.md"
+license = {text = "GPL-3.0-or-later"}
+requires-python = ">=3.9"
+dependencies = [
+    "qhy178 @ git+https://github.com/kocer/qhy178-open",
+    "numpy>=1.20",
+    "PyQt6>=6.4",
+    "pyqtgraph>=0.13",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+mosaic = "mosaic.gui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["mosaic*"]
