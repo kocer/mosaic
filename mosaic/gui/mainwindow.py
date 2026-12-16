@@ -13,10 +13,12 @@ from ..core.events import Bus
 from ..core.mount import MountDevice, SimLX200Port
 from ..core.pointing import Pointing, PointingBusy
 from ..core.library import Library as SessionLibrary
+from ..core.livestack import LiveStacker
 from ..core.profile import Profile
 from ..core.sequence import Sequencer
 from ..core.skysim import Optics
 from ..core.solver import AstrometryNet
+from ..core.stacking import StackRunner
 from ..core.storage import Storage
 from . import theme
 from .bridge import QtBridge, run_async
@@ -26,6 +28,7 @@ from .panels.log import LogPanel
 from .panels.mount import MountPanel
 from .panels.sequence import SequencePanel
 from .panels.sessions import SessionsPanel
+from .panels.stack import StackPanel
 from .viewer import STRETCHES, Viewer
 
 
@@ -57,6 +60,8 @@ class Context:
         self.live_calibration = LiveCalibration(self.bus, self.calib_library)
         self.library = SessionLibrary(bus=self.bus)     # root: set by the Sessions panel from the profile
         self.library.attach()
+        self.stacker = StackRunner(self.bus, self.calib_library, self.library)
+        self.live_stacker = LiveStacker(self.bus, self.calib_library)
         self.colors = theme.apply(app)
         self.camera_panel = None
         self.window = None
@@ -196,6 +201,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.mount_panel = MountPanel(ctx)
         self.calibration_panel = CalibrationPanel(ctx)
         self.sessions_panel = SessionsPanel(ctx)
+        self.stack_panel = StackPanel(ctx)
         self.docks = {}
         self._dock("Camera", self.camera_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
         self._dock("Mount", self.mount_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
@@ -208,6 +214,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._dock("Sessions", self.sessions_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
         self._dock("Log", self.log_panel, QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
         self.tabifyDockWidget(self.docks["Sequence"], self.docks["Sessions"])
+        self._dock("Stack", self.stack_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
+        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Stack"])
         self.docks["Sequence"].raise_()
 
         self.pix_label = QtWidgets.QLabel()
@@ -298,6 +306,9 @@ class MainWindow(QtWidgets.QMainWindow):
         pr.triggered.connect(self.edit_profile)
         bm = t.addAction("Build calibration master...")
         bm.triggered.connect(lambda: self.calibration_panel.build_dialog())
+        st = t.addAction("Stack frames...")
+        st.setToolTip("register and combine light frames (Stack panel)")
+        st.triggered.connect(self.show_stack_panel)
         rs = t.addAction("Rescan sessions")
         rs.setToolTip("re-read the storage folder into the Sessions panel")
         rs.triggered.connect(self.sessions_panel.rescan)
@@ -317,7 +328,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def reset_layout(self):
         L, R, B = (QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, QtCore.Qt.DockWidgetArea.RightDockWidgetArea,
                    QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
-        areas = {"Camera": L, "Mount": L, "Sequence": R, "Calibration": R, "Sessions": R, "Log": B}
+        areas = {"Camera": L, "Mount": L, "Sequence": R, "Calibration": R, "Sessions": R, "Stack": R, "Log": B}
         for title, d in self.docks.items():
             d.setFloating(False)
             d.show()
@@ -330,6 +341,11 @@ class MainWindow(QtWidgets.QMainWindow):
             for d in docks[1:]:
                 self.tabifyDockWidget(docks[0], d)
             docks[0].raise_()
+
+    def show_stack_panel(self):
+        d = self.docks["Stack"]
+        d.show()
+        d.raise_()
 
     def edit_profile(self):
         if ProfileDialog(self.ctx.profile, self, solved=self.ctx.pointing.last).exec():
@@ -387,8 +403,10 @@ class MainWindow(QtWidgets.QMainWindow):
     # --- events ------------------------------------------------------------------------------
     def on_event(self, topic, data):
         if topic == "camera.frame":
-            # live frames are shown calibrated (calibration.frame) while that is switched on
-            if not (data["source"] == "live" and self.ctx.live_calibration.enabled):
+            # live frames are shown calibrated (calibration.frame) while that is switched on; sequence
+            # frames give way to the live stack (stack.live) while live stacking is on
+            if not (data["source"] == "live" and self.ctx.live_calibration.enabled) and \
+                    not (data["source"] == "sequence" and self.ctx.live_stacker.enabled):
                 self.viewer.show_frame(data["image"], data["frame"])
             now = time.monotonic()
             self._fps_times = [t for t in self._fps_times if now - t < 2] + [now]
@@ -399,6 +417,12 @@ class MainWindow(QtWidgets.QMainWindow):
         elif topic == "calibration.frame":
             if self.ctx.live_calibration.enabled:
                 self.viewer.show_frame(data["image"], data["frame"])
+        elif topic == "stack.live":
+            if self.ctx.live_stacker.enabled and data["image"] is not None:
+                self.viewer.show_frame(data["image"])
+        elif topic == "stack.state":
+            if data["state"] == "done" and data["image"] is not None:
+                self.viewer.show_frame(data["image"])
         elif topic in ("camera.disconnected", "live.state") and not data.get("running", False):
             self.fps_label.setText("")
         elif topic == "pointing.solved":
@@ -436,6 +460,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.ctx.calib_builder.cancel()
             self.ctx.calib_builder.wait(10)
             self.ctx.live_calibration.close()
+            self.ctx.stacker.cancel()
+            self.ctx.stacker.wait(30)
+            self.ctx.live_stacker.close()
         finally:
             self.ctx.library.close()
             if self.ctx._sky_catalogue is not None:

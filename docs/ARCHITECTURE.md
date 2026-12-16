@@ -58,6 +58,10 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `pointing.solve_failed` | `message`, `exposure_s`, `retry_exposure_s` (None: no retry left), `attempt` | Pointing |
 | `pointing.synced` | `ra`, `dec`, `correction_arcsec` (how far the mount was off), `rotation_deg` | Pointing |
 | `pointing.finished` | `operation`, `success`, `aborted` (bool), `message`, `iterations`, `residual_arcsec`, `solved`, `rotation_deg` | Pointing |
+| `stack.state` | `state` ("running", "done", "failed", "cancelled"), `message`, `record` (dict or None), `image` (float32 stack or None) | StackRunner |
+| `stack.progress` | `fraction` (0..1), `message` | StackRunner |
+| `stack.live` | `image` (float32 running mean, or None before a reference), `frames_used`, `frames_rejected`, `rejected` (list of {`path`, `reason`}, newest last), `last` (dict: `path`, `accepted`, `reason`, `registration`, `ms`, ...), `reference` (path or None), `pending`, `total_exposure_s` | LiveStacker (after every frame) |
+| `stack.live_state` | `enabled` (bool), `frames_used` | LiveStacker (enable, disable, reset) |
 | `log` | `level` ("info", "warning", "error"), `message` | anyone |
 
 ## Core modules (phase 1)
@@ -93,6 +97,30 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   relative path and validated by size + mtime. Metrics run in `spawn` worker processes, driven by
   the library's own thread; grading flags outliers per night/target/type with a reason. Follows
   `sequence.saved`. Never moves or deletes files.
+* `core/registration.py`: star-based registration. Stars from `qhy178.analysis.find_stars`,
+  refined by a Gaussian-windowed centroid (vectorised), elongated detections (trails) dropped;
+  triangle descriptors (side ratios, invariant to translation, rotation, scale and mirroring)
+  of the brightest stars matched through a k-d tree with orientation checked, RANSAC over
+  matched triangles, least-squares refinement on all matched stars (similarity or affine).
+  Mirroring is never guessed: a mirrored frame is refused (the reason says it matches mirrored)
+  unless `mirror` is set. `warp` resamples float32 data with `cv2.warpAffine` (Lanczos4, cubic
+  or linear) and returns a coverage mask.
+* `core/stacking.py`: deep-sky stacking. Frames the Sessions library rejects are skipped
+  (unless asked); each frame is calibrated with the calibration library's plan, its stars
+  detected, registered to the reference (best HFR, or the user's) and warped onto it (NaN where
+  not covered) in `spawn` worker processes, through a work folder next to the output that is
+  removed afterwards. Normalisation (background offset, photometric scale from matched star
+  fluxes), weights (1/noise^2, 1/HFR^2 or none), and combination (average, median, kappa-sigma,
+  winsorized sigma clipping) in row strips bounded by `memory_mb`; strips give bit-identical
+  results to the whole array. Output: float32 FITS with provenance (`NCOMBINE`, `COMBMETH`,
+  `CLIPKAPL`/`CLIPKAPH`, `NORMMETH`, `WGHTMETH`, `REFFRAME`, `IMCMBnnn`, ...), a weight map
+  `<name>_weights.fits` and a JSON sidecar with every frame's registration, scale, weight and
+  rejected fraction. `StackRunner` runs one stack at a time from a thread with progress and
+  cancel.
+* `core/livestack.py`: `LiveStacker` (EAA) follows `sequence.saved` (LIGHT frames) on its own
+  thread: calibrate, register to the first good frame, warp, normalise, and add to a running
+  weighted mean with a per-pixel outlier guard (running weighted variance, kappa rejection after
+  a few frames). A new sequence starts a new stack. Saved files are never modified.
 
 ## Core modules (phase 2: mount and pointing)
 
@@ -127,8 +155,11 @@ sequence panel (steps table, run/pause/abort, progress), calibration panel (mast
 match status for the current camera settings, build from files/folder or from the sequence step
 just finished, delete, display-only live calibration), sessions panel (night/target/type tree,
 sortable frame table with metrics and flags, HFR/stars/background over time, FITS header, accept/
-reject with A/R/U, previous/next with P/N, open folder), log. Dark theme and a
-red night-vision mode.
+reject with A/R/U, previous/next with P/N, open folder), stack panel (frames from a folder,
+files or the Sessions selection; method, kappa, weights, normalisation, interpolation, reference,
+calibration; run with progress and cancel; result shown in the viewer and saved under
+`<storage root>/stacks/`; a live-stack toggle that shows the running stack in the viewer while a
+sequence runs), log. Dark theme and a red night-vision mode.
 
 Phase 2 additions: mount panel (connect, position, catalogue lookup, goto/sync, and a plate
 solving group: solve exposure, tolerance, "Solve & sync", "Center on target" with iteration
@@ -145,6 +176,7 @@ or "sky at the simulated mount" (`mosaic --sim --sky`).
    an own quad-hash solver on a Gaia catalog); centre-on-target; field rotation. Done up to the
    own solver: see "Core modules (phase 2)".
 3. Registration and stacking; live stacking.
+3. Registration and stacking; live stacking (done: see the core modules above).
 4. Mosaic planning, capture (goto + solve per panel) and assembly (reprojection onto a common
    WCS, background matching, seam blending).
 5. Planetary: lucky imaging (quality ranking, multi-point alignment, stacking, wavelets) and
