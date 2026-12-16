@@ -50,6 +50,44 @@ def read_header(data: bytes):
                 hdr[key] = _parse_value(card[10:])
 
 
+def read_header_bytes(path, max_blocks=64):
+    """The raw primary header (whole 2880-byte blocks up to and including the one with END),
+    read block by block so only the header is touched, not the data."""
+    out = bytearray()
+    with open(path, "rb") as f:
+        while len(out) < max_blocks * 2880:
+            block = f.read(2880)
+            if len(block) < 2880:
+                raise ValueError("truncated FITS header")
+            out += block
+            if any(block[i:i + 8] == b"END     " for i in range(0, 2880, 80)):
+                return bytes(out)
+    raise ValueError(f"no END card in the first {max_blocks} header blocks")
+
+
+def header_cards(raw: bytes):
+    """The 80-character cards of a raw header, up to (not including) END, right-stripped."""
+    cards = []
+    for i in range(0, len(raw), 80):
+        card = raw[i:i + 80].decode("latin-1")
+        if card[:8] == "END     ":
+            break
+        cards.append(card.rstrip())
+    return cards
+
+
+def read_fits_header(path):
+    """(header dict, data offset, expected data bytes) without reading the pixel data."""
+    hdr, off = read_header(read_header_bytes(path))
+    if hdr.get("SIMPLE") is not True:
+        raise ValueError("not a FITS file")
+    naxis = int(hdr.get("NAXIS", 0))
+    n = abs(int(hdr.get("BITPIX", 8))) // 8 if naxis else 0
+    for i in range(1, naxis + 1):
+        n *= int(hdr.get(f"NAXIS{i}", 0))
+    return hdr, off, n
+
+
 def read_fits(path):
     """Return (image, header). Integer data with BZERO 2^(n-1) comes back unsigned (e.g. uint16)."""
     data = Path(path).read_bytes()

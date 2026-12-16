@@ -44,6 +44,9 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `calibration.library` | `entries` (list of master records) | MasterBuilder (after a build or delete) |
 | `calibration.live` | `enabled` (bool) | LiveCalibration |
 | `calibration.frame` | `frame`, `image` (float32 calibrated, or the raw image if nothing matched), `source` ("live"), `plan`, `applied` (bool) | LiveCalibration |
+| `library.scanned` | `root`, `files`, `read`, `reused`, `removed`, `errors`, `elapsed_s` | Library |
+| `library.changed` | `paths` (list of absolute paths), `reason` ("added", "metrics", "decision") | Library |
+| `library.progress` | `done`, `total`, `running` (bool) | Library |
 | `log` | `level` ("info", "warning", "error"), `message` | anyone |
 
 ## Core modules (phase 1)
@@ -73,6 +76,12 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   and cancel; `StepTracker` announces finished calibration steps of a sequence so they can be
   built at once; `LiveCalibration` calibrates live frames for display on its own thread (the
   newest frame wins; saved files are never touched).
+* `core/library.py`: the session library. Scans `<root>/<night>/<target>/<TYPE>/*.fits` reading
+  only headers; caches headers, per-frame metrics (background, noise, star count, HFR, FWHM,
+  eccentricity) and the user's accept/reject decision in `<root>/.mosaic-library.sqlite`, keyed by
+  relative path and validated by size + mtime. Metrics run in `spawn` worker processes, driven by
+  the library's own thread; grading flags outliers per night/target/type with a reason. Follows
+  `sequence.saved`. Never moves or deletes files.
 
 ## GUI (phase 1)
 
@@ -80,7 +89,9 @@ Main window with dockable, persistent panels: image viewer (pyqtgraph: GPU LUT, 
 levels, zoom/pan, crosshair, star overlay with HFR), camera panel (connect, settings, live),
 sequence panel (steps table, run/pause/abort, progress), calibration panel (master library with
 match status for the current camera settings, build from files/folder or from the sequence step
-just finished, delete, display-only live calibration), session browser, log. Dark theme and a
+just finished, delete, display-only live calibration), sessions panel (night/target/type tree,
+sortable frame table with metrics and flags, HFR/stars/background over time, FITS header, accept/
+reject with A/R/U, previous/next with P/N, open folder), log. Dark theme and a
 red night-vision mode.
 
 ## Later phases

@@ -11,6 +11,7 @@ from ..core.calibration import Library, LiveCalibration, MasterBuilder, StepTrac
 from ..core.camera import CameraDevice
 from ..core.events import Bus
 from ..core.mount import MountDevice
+from ..core.library import Library as SessionLibrary
 from ..core.profile import Profile
 from ..core.sequence import Sequencer
 from ..core.storage import Storage
@@ -21,6 +22,7 @@ from .panels.camera import CameraPanel
 from .panels.log import LogPanel
 from .panels.mount import MountPanel
 from .panels.sequence import SequencePanel
+from .panels.sessions import SessionsPanel
 from .viewer import STRETCHES, Viewer
 
 
@@ -40,6 +42,8 @@ class Context:
         self.calib_builder = MasterBuilder(self.bus, self.calib_library)
         self.step_tracker = StepTracker(self.bus)
         self.live_calibration = LiveCalibration(self.bus, self.calib_library)
+        self.library = SessionLibrary(bus=self.bus)     # root: set by the Sessions panel from the profile
+        self.library.attach()
         self.colors = theme.apply(app)
         self.camera_panel = None
         self.window = None
@@ -147,6 +151,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log_panel = LogPanel(ctx)
         self.mount_panel = MountPanel(ctx)
         self.calibration_panel = CalibrationPanel(ctx)
+        self.sessions_panel = SessionsPanel(ctx)
         self.docks = {}
         self._dock("Camera", self.camera_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
         self._dock("Mount", self.mount_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
@@ -156,7 +161,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._dock("Calibration", self.calibration_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
         self.tabifyDockWidget(self.docks["Sequence"], self.docks["Calibration"])
         self.docks["Sequence"].raise_()
+        self._dock("Sessions", self.sessions_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
         self._dock("Log", self.log_panel, QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Sessions"])
+        self.docks["Sequence"].raise_()
 
         self.pix_label = QtWidgets.QLabel()
         self.fps_label = QtWidgets.QLabel()
@@ -236,6 +244,9 @@ class MainWindow(QtWidgets.QMainWindow):
         pr.triggered.connect(self.edit_profile)
         bm = t.addAction("Build calibration master...")
         bm.triggered.connect(lambda: self.calibration_panel.build_dialog())
+        rs = t.addAction("Rescan sessions")
+        rs.setToolTip("re-read the storage folder into the Sessions panel")
+        rs.triggered.connect(self.sessions_panel.rescan)
         h = m.addMenu("&Help")
         ab = h.addAction("About")
         ab.triggered.connect(lambda: QtWidgets.QMessageBox.about(
@@ -246,6 +257,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ctx.colors = theme.apply(self.ctx.app, night=on)
         self.viewer.set_night(on)
         self.calibration_panel.refresh()          # status colours come from ctx.colors
+        self.sessions_panel.apply_theme()
         self.settings.setValue("night", on)
 
     def reset_layout(self):
@@ -269,6 +281,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if ProfileDialog(self.ctx.profile, self).exec():
             self.ctx.bus.log("equipment and site profile saved")
             self.ctx.bus.emit("calibration.library", entries=self.ctx.calib_library.entries())  # root may have moved
+            self.sessions_panel.rescan()        # the storage root may have changed
 
     def open_fits(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open FITS", self.ctx.profile.storage_root,
@@ -335,5 +348,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self.ctx.calib_builder.wait(10)
             self.ctx.live_calibration.close()
         finally:
+            self.ctx.library.close()
             self.ctx.bridge.close()
         e.accept()
