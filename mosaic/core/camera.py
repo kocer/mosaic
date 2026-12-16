@@ -13,6 +13,9 @@ abort path never raises). Every change of owner is published as `camera.owner`.
 its frame, so an abort that lands just before (or while) `expose` starts the snap is remembered
 until the owner releases the camera; `expose` then refuses to start (StreamError "aborted") or
 the snap in flight is aborted again until it gives up.
+
+`open_stream(owner)` gives the owner the continuous stream (every frame, in order: planetary
+video recording) as a `FrameStream`; the same ownership and abort rules apply to it.
 """
 from __future__ import annotations
 
@@ -213,6 +216,24 @@ class CameraDevice:
             cam.abort()
             time.sleep(period_s)
 
+    # --- continuous stream (planetary recording) -----------------------------------------------
+    def open_stream(self, owner, queue_bytes=None, timeout=None, **settings):
+        """A FrameStream of every frame, in order, from the camera's continuous stream (qhy178
+        `start()` + `get()`), for `owner` (who must hold the camera). Settings are applied
+        first (a change of ROI or bit depth must happen before the stream starts). `queue_bytes`
+        bounds the frames waiting for the reader (qhy178 drops the oldest beyond it and counts
+        them); it is restored when the stream is closed. `abort(owner)` makes the waiting
+        `next()` raise StreamError("aborted"), as for `expose`."""
+        with self._lock:
+            if owner is None or self._owner != owner:
+                raise CameraBusy(f"{owner} does not own the camera")
+            self.require()
+            if self._abort_pending:
+                raise StreamError("aborted")
+        if settings:
+            self.set(owner, **settings)
+        return FrameStream(self, owner, queue_bytes, timeout)
+
     # --- live view ---------------------------------------------------------------------------
     @property
     def live(self):
@@ -272,3 +293,79 @@ class CameraDevice:
                 self._live_thread = None
                 self.release(self.LIVE)
                 self.bus.emit("live.state", running=False)
+
+
+class FrameStream:
+    """Iterator over the frames of the continuous stream opened by `CameraDevice.open_stream`.
+
+    Use it as a context manager (or call close()): closing stops the stream. `frames` counts the
+    frames delivered; `dropped` the frames the driver discarded because the reader fell more than
+    `queue_bytes` behind; `seq_gaps` the frames missing between the driver's sequence numbers of
+    the frames delivered (the same frames, counted from the other side); `resyncs` the stream
+    resynchronisations (lost USB data) seen while it ran, known after close()."""
+
+    def __init__(self, device, owner, queue_bytes, timeout):
+        self.device, self.owner, self.timeout = device, owner, timeout
+        cam = device.require()
+        self.cam = cam
+        self._saved_queue = cam.queue_bytes
+        if queue_bytes:
+            cam.queue_bytes = int(queue_bytes)
+        self._dropped0 = cam.dropped
+        self._resyncs0 = cam.resyncs
+        self.frames = 0
+        self.seq_gaps = 0
+        self.resyncs = 0
+        self._last_seq = None
+        self._closed = False
+        cam.start()
+
+    @property
+    def dropped(self):
+        return self.cam.dropped - self._dropped0
+
+    @property
+    def frame_period_s(self):
+        r = self.cam.regs
+        return r.frame_us() / 1e6 if r is not None else None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._closed:
+            raise StopIteration
+        dev = self.device
+        with dev._lock:
+            if dev._owner != self.owner or dev.cam is not self.cam:
+                raise CameraBusy(f"{self.owner} no longer owns the camera")
+            if dev._abort_pending:
+                raise StreamError("aborted")
+            dev._exposures += 1
+            dev._exposing = dev._exposures
+        try:
+            f = self.cam.get(self.timeout)
+        finally:
+            with dev._lock:
+                dev._exposing = 0
+        if self._last_seq is not None and f.seq > self._last_seq + 1:
+            self.seq_gaps += f.seq - self._last_seq - 1
+        self._last_seq = f.seq
+        self.frames += 1
+        return f
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.cam.stop()
+        finally:
+            self.cam.queue_bytes = self._saved_queue
+            self.resyncs = self.cam.resyncs - self._resyncs0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

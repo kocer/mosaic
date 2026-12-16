@@ -16,6 +16,8 @@ from ..core.pointing import Pointing, PointingBusy
 from ..core.library import Library as SessionLibrary
 from ..core.livestack import LiveStacker
 from ..core.mosaicrun import MosaicRunner
+from ..core.planetary import PlanetaryRunner
+from ..core.planetcapture import PlanetaryRecorder
 from ..core.profile import Profile
 from ..core.sequence import Sequencer
 from ..core.skysim import Optics
@@ -30,6 +32,7 @@ from .panels.camera import CameraPanel
 from .panels.log import LogPanel
 from .panels.mosaic import MosaicPanel
 from .panels.mount import MountPanel
+from .panels.planetary import PlanetaryPanel
 from .panels.sequence import SequencePanel
 from .panels.sessions import SessionsPanel
 from .panels.stack import StackPanel
@@ -68,6 +71,8 @@ class Context:
         self.stacker = StackRunner(self.bus, self.calib_library, self.library)
         self.live_stacker = LiveStacker(self.bus, self.calib_library)
         self.assembler = AssemblyRunner(self.bus, self.solver)
+        self.planetary = PlanetaryRunner(self.bus)
+        self.planet_recorder = PlanetaryRecorder(self.bus, self.device, self.profile)
         self.colors = theme.apply(app)
         self.camera_panel = None
         self.window = None
@@ -210,6 +215,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stack_panel = StackPanel(ctx)
         self.mosaic_panel = MosaicPanel(ctx)
         self.assembly_panel = AssemblyPanel(ctx)
+        self.planetary_panel = PlanetaryPanel(ctx)
         self.docks = {}
         self._dock("Camera", self.camera_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
         self._dock("Mount", self.mount_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
@@ -228,6 +234,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabifyDockWidget(self.docks["Sequence"], self.docks["Mosaic"])
         self._dock("Mosaic assembly", self.assembly_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
         self.tabifyDockWidget(self.docks["Sequence"], self.docks["Mosaic assembly"])
+        self._dock("Planetary", self.planetary_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
+        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Planetary"])
         self.docks["Sequence"].raise_()
 
         self.pix_label = QtWidgets.QLabel()
@@ -327,6 +335,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.assemble_action = t.addAction("Assemble mosaic...")
         self.assemble_action.setToolTip("reproject, match and blend panel stacks into one image (Mosaic assembly panel)")
         self.assemble_action.triggered.connect(self.show_assembly_panel)
+        pl = t.addAction("Planetary...")
+        pl.setToolTip("record planet videos, stack them (lucky imaging), sharpen, derotate (Planetary panel)")
+        pl.triggered.connect(self.show_planetary_panel)
         rs = t.addAction("Rescan sessions")
         rs.setToolTip("re-read the storage folder into the Sessions panel")
         rs.triggered.connect(self.sessions_panel.rescan)
@@ -343,13 +354,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sessions_panel.apply_theme()
         self.mosaic_panel.apply_theme()
         self.assembly_panel.apply_theme()         # the footprint map takes ctx.colors
+        self.planetary_panel.apply_theme()
         self.settings.setValue("night", on)
 
     def reset_layout(self):
         L, R, B = (QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, QtCore.Qt.DockWidgetArea.RightDockWidgetArea,
                    QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
         areas = {"Camera": L, "Mount": L, "Sequence": R, "Calibration": R, "Sessions": R, "Stack": R,
-                 "Mosaic": R, "Mosaic assembly": R, "Log": B}
+                 "Mosaic": R, "Mosaic assembly": R, "Planetary": R, "Log": B}
         for title, d in self.docks.items():
             d.setFloating(False)
             d.show()
@@ -375,6 +387,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def show_assembly_panel(self):
         d = self.docks["Mosaic assembly"]
+        d.show()
+        d.raise_()
+
+    def show_planetary_panel(self):
+        d = self.docks["Planetary"]
         d.show()
         d.raise_()
 
@@ -497,6 +514,8 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             self.ctx.mosaic_runner.abort()
             self.ctx.mosaic_runner.wait(10)
+            self.ctx.planet_recorder.stop()
+            self.ctx.planet_recorder.wait(10)          # the SER is closed properly
             self.ctx.pointing.abort()
             self.ctx.pointing.wait_idle(10)        # its solve-field (and children) are gone then
             if self.ctx.sequencer.state != "idle":
@@ -511,6 +530,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.ctx.stacker.wait(30)
             self.ctx.assembler.cancel()
             self.ctx.assembler.wait(30)
+            self.ctx.planetary.cancel()
+            self.ctx.planetary.wait(30)
             self.ctx.live_stacker.close()
         finally:
             self.ctx.library.close()
