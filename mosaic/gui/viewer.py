@@ -239,5 +239,7 @@ class Viewer(QtWidgets.QWidget):
 
 def _measure(image):
     """Star measurement for the overlay (worker thread)."""
-    stars = analysis.measure_field(image, n=12, saturation=analysis.saturation_level(image.dtype))
+    # calibrated (float) frames: analysis.full_scale() only knows the camera's integer types
+    sat = analysis.saturation_level(image.dtype) if image.dtype.kind in "ui" else None
+    stars = analysis.measure_field(image, n=12, saturation=sat)
     return image.shape, stars

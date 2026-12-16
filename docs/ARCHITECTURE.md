@@ -38,6 +38,12 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `sequence.progress` | `step_index`, `frame_index`, `step_count`, `frames_done`, `frames_total`, `eta_s` | Sequencer |
 | `sequence.saved` | `path`, `frame_type`, `stats` (dict) | Sequencer |
 | `sequence.finished` | `completed` (bool), `message` | Sequencer |
+| `calibration.step_ready` | `kind` (BIAS/DARK/DARKFLAT/FLAT), `paths`, `step_index`, `complete` (bool) | StepTracker |
+| `calibration.build` | `state` ("running", "done", "failed", "cancelled"), `kind`, `message`, `record` (dict or None) | MasterBuilder |
+| `calibration.progress` | `fraction` (0..1), `message` | MasterBuilder |
+| `calibration.library` | `entries` (list of master records) | MasterBuilder (after a build or delete) |
+| `calibration.live` | `enabled` (bool) | LiveCalibration |
+| `calibration.frame` | `frame`, `image` (float32 calibrated, or the raw image if nothing matched), `source` ("live"), `plan`, `applied` (bool) | LiveCalibration |
 | `log` | `level` ("info", "warning", "error"), `message` | anyone |
 
 ## Core modules (phase 1)
@@ -55,15 +61,26 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 * `core/sequence.py`: `Sequence` (a list of `Step`s: frame type, count, exposure, gain, offset,
   bits, bin, ROI, target) and `Sequencer` (worker thread; pause, resume, abort; progress and
   ETA; one FITS per frame).
-* `core/calibration.py`: master bias/dark/flat building (sigma-clipped mean, memory-bounded),
-  a library index matched by mode/exposure/gain/offset/ROI/bin and age (the camera has no
-  temperature sensor, so darks are matched by time instead), and applying calibration.
+* `core/calibration.py`: master bias/dark/dark-flat/flat building (per-pixel iterative
+  kappa-sigma mean or median, in row strips so memory does not grow with the frame count;
+  darks optionally bias-subtracted, flats bias- or dark-flat-subtracted and normalised), input
+  validation (shape, bit depth, binning, ROI, gain, offset, dark exposure within 1%), float32
+  master FITS with provenance (`NCOMBINE`, `COMBMETH`, `CLIPKAPP`, `IMCMBnnn`, a sidecar JSON),
+  a library (`<storage root>/calibration/masters/index.json`) matched by mode and exposure and
+  ranked by age (the camera has no temperature sensor, so darks carry the time their frames
+  were taken and warn past 6 h), and applying calibration (`calibrate`, hot-pixel map,
+  cosmetic correction). `MasterBuilder` runs builds in a spawned worker process with progress
+  and cancel; `StepTracker` announces finished calibration steps of a sequence so they can be
+  built at once; `LiveCalibration` calibrates live frames for display on its own thread (the
+  newest frame wins; saved files are never touched).
 
 ## GUI (phase 1)
 
 Main window with dockable, persistent panels: image viewer (pyqtgraph: GPU LUT, histogram and
 levels, zoom/pan, crosshair, star overlay with HFR), camera panel (connect, settings, live),
-sequence panel (steps table, run/pause/abort, progress), session browser, log. Dark theme and a
+sequence panel (steps table, run/pause/abort, progress), calibration panel (master library with
+match status for the current camera settings, build from files/folder or from the sequence step
+just finished, delete, display-only live calibration), session browser, log. Dark theme and a
 red night-vision mode.
 
 ## Later phases
