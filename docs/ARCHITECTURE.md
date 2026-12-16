@@ -38,6 +38,9 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `sequence.progress` | `step_index`, `frame_index`, `step_count`, `frames_done`, `frames_total`, `eta_s` | Sequencer |
 | `sequence.saved` | `path`, `frame_type`, `stats` (dict) | Sequencer |
 | `sequence.finished` | `completed` (bool), `message` | Sequencer |
+| `library.scanned` | `root`, `files`, `read`, `reused`, `removed`, `errors`, `elapsed_s` | Library |
+| `library.changed` | `paths` (list of absolute paths), `reason` ("added", "metrics", "decision") | Library |
+| `library.progress` | `done`, `total`, `running` (bool) | Library |
 | `log` | `level` ("info", "warning", "error"), `message` | anyone |
 
 ## Core modules (phase 1)
@@ -55,6 +58,12 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 * `core/sequence.py`: `Sequence` (a list of `Step`s: frame type, count, exposure, gain, offset,
   bits, bin, ROI, target) and `Sequencer` (worker thread; pause, resume, abort; progress and
   ETA; one FITS per frame).
+* `core/library.py`: the session library. Scans `<root>/<night>/<target>/<TYPE>/*.fits` reading
+  only headers; caches headers, per-frame metrics (background, noise, star count, HFR, FWHM,
+  eccentricity) and the user's accept/reject decision in `<root>/.mosaic-library.sqlite`, keyed by
+  relative path and validated by size + mtime. Metrics run in `spawn` worker processes, driven by
+  the library's own thread; grading flags outliers per night/target/type with a reason. Follows
+  `sequence.saved`. Never moves or deletes files.
 * `core/calibration.py`: master bias/dark/flat building (sigma-clipped mean, memory-bounded),
   a library index matched by mode/exposure/gain/offset/ROI/bin and age (the camera has no
   temperature sensor, so darks are matched by time instead), and applying calibration.
@@ -63,7 +72,9 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 
 Main window with dockable, persistent panels: image viewer (pyqtgraph: GPU LUT, histogram and
 levels, zoom/pan, crosshair, star overlay with HFR), camera panel (connect, settings, live),
-sequence panel (steps table, run/pause/abort, progress), session browser, log. Dark theme and a
+sequence panel (steps table, run/pause/abort, progress), sessions panel (night/target/type tree,
+sortable frame table with metrics and flags, HFR/stars/background over time, FITS header, accept/
+reject with A/R/U, previous/next with P/N, open folder), log. Dark theme and a
 red night-vision mode.
 
 ## Later phases

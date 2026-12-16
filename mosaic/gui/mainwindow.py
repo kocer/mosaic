@@ -9,6 +9,7 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 from .. import __version__
 from ..core.camera import CameraDevice
 from ..core.events import Bus
+from ..core.library import Library
 from ..core.profile import Profile
 from ..core.sequence import Sequencer
 from ..core.storage import Storage
@@ -17,6 +18,7 @@ from .bridge import QtBridge
 from .panels.camera import CameraPanel
 from .panels.log import LogPanel
 from .panels.sequence import SequencePanel
+from .panels.sessions import SessionsPanel
 from .viewer import STRETCHES, Viewer
 
 
@@ -31,6 +33,8 @@ class Context:
         self.device = CameraDevice(self.bus, transport_factory=transport_factory)
         self.storage = Storage(self.profile)
         self.sequencer = Sequencer(self.bus, self.device, self.storage)
+        self.library = Library(bus=self.bus)     # root: set by the Sessions panel from the profile
+        self.library.attach()
         self.colors = theme.apply(app)
         self.camera_panel = None
         self.window = None
@@ -136,10 +140,14 @@ class MainWindow(QtWidgets.QMainWindow):
         ctx.camera_panel = self.camera_panel
         self.sequence_panel = SequencePanel(ctx)
         self.log_panel = LogPanel(ctx)
+        self.sessions_panel = SessionsPanel(ctx)
         self.docks = {}
         self._dock("Camera", self.camera_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
         self._dock("Sequence", self.sequence_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
+        self._dock("Sessions", self.sessions_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
         self._dock("Log", self.log_panel, QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Sessions"])
+        self.docks["Sequence"].raise_()
 
         self.pix_label = QtWidgets.QLabel()
         self.fps_label = QtWidgets.QLabel()
@@ -217,6 +225,9 @@ class MainWindow(QtWidgets.QMainWindow):
         t = m.addMenu("&Tools")
         pr = t.addAction("Equipment and site...")
         pr.triggered.connect(self.edit_profile)
+        rs = t.addAction("Rescan sessions")
+        rs.setToolTip("re-read the storage folder into the Sessions panel")
+        rs.triggered.connect(self.sessions_panel.rescan)
         h = m.addMenu("&Help")
         ab = h.addAction("About")
         ab.triggered.connect(lambda: QtWidgets.QMessageBox.about(
@@ -226,20 +237,25 @@ class MainWindow(QtWidgets.QMainWindow):
     def set_night(self, on):
         self.ctx.colors = theme.apply(self.ctx.app, night=on)
         self.viewer.set_night(on)
+        self.sessions_panel.apply_theme()
         self.settings.setValue("night", on)
 
     def reset_layout(self):
         for title, area in (("Camera", QtCore.Qt.DockWidgetArea.LeftDockWidgetArea),
                             ("Sequence", QtCore.Qt.DockWidgetArea.RightDockWidgetArea),
+                            ("Sessions", QtCore.Qt.DockWidgetArea.RightDockWidgetArea),
                             ("Log", QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)):
             d = self.docks[title]
             d.setFloating(False)
             d.show()
             self.addDockWidget(area, d)
+        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Sessions"])
+        self.docks["Sequence"].raise_()
 
     def edit_profile(self):
         if ProfileDialog(self.ctx.profile, self).exec():
             self.ctx.bus.log("equipment and site profile saved")
+            self.sessions_panel.rescan()        # the storage root may have changed
 
     def open_fits(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open FITS", self.ctx.profile.storage_root,
@@ -297,5 +313,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.ctx.sequencer.wait(10)
             self.ctx.device.disconnect()
         finally:
+            self.ctx.library.close()
             self.ctx.bridge.close()
         e.accept()
