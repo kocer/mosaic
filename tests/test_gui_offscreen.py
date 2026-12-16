@@ -195,3 +195,33 @@ def test_solution_overlay_arrows(window, pa, flipped):
     assert e == pytest.approx(want_e, abs=1e-3)
     v.show_frame(np.zeros((100, 100), np.uint16))    # another size: the overlay goes
     assert wait_for(lambda: not v.overlay_visible)
+
+
+def test_goto_below_horizon_asks_first(window, monkeypatch):
+    import datetime as _dt
+    from mosaic.core import astro
+    ctx = window.ctx
+    ctx.profile.site_lat_deg, ctx.profile.site_lon_deg = 41.03, 28.95
+    # a target that is below the horizon right now: the anti-zenith direction
+    now = _dt.datetime.now(_dt.timezone.utc)
+    lst = astro.lst_hours(astro.julian_date(now), 28.95) * 15
+    ra, dec = astro.jnow_to_j2000((lst + 180) % 360, -41.03, now)
+    mp = window.mount_panel
+    mp.port.setCurrentText("Simulated mount")
+    mp.connect_btn.click()
+    assert wait_for(lambda: ctx.mount.connected)
+    gotos = []
+    monkeypatch.setattr(ctx.mount, "goto", lambda *a: gotos.append(a))
+    mp.ra_in.setText(f"{ra:.4f}")
+    mp.dec_in.setText(f"{dec:.4f}")
+    asked = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question",
+                        lambda *a, **k: asked.append(a[2]) or QtWidgets.QMessageBox.StandardButton.No)
+    mp.goto_btn.click()
+    QtTest.QTest.qWait(200)
+    assert asked and "below the horizon" in asked[0] and gotos == []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *a, **k: QtWidgets.QMessageBox.StandardButton.Yes)
+    mp.goto_btn.click()
+    assert wait_for(lambda: len(gotos) == 1)
+    mp.connect_btn.click()
+    assert wait_for(lambda: not ctx.mount.connected)

@@ -204,6 +204,25 @@ class MountPanel(QtWidgets.QWidget):
             raise ValueError("coordinates out of range")
         return ra, dec
 
+    MIN_ALT_DEG = 15.0
+
+    def _horizon_ok(self, ra, dec, what):
+        """Altitude check before moving the mount (needs the site in the profile). Below the
+        horizon: ask; low: warn in the log. Returns False if the user declined."""
+        p = self.ctx.profile
+        if p.site_lat_deg is None or p.site_lon_deg is None:
+            return True
+        now = _dt.datetime.now(_dt.timezone.utc)
+        alt, az = astro.altaz(*astro.j2000_to_jnow(ra, dec, now), now, p.site_lat_deg, p.site_lon_deg)
+        if alt < 0:
+            r = QtWidgets.QMessageBox.question(
+                self, what, f"The target is {-alt:.0f}\u00b0 below the horizon (azimuth {az:.0f}\u00b0). "
+                            f"{what} anyway?")
+            return r == QtWidgets.QMessageBox.StandardButton.Yes
+        if alt < self.MIN_ALT_DEG:
+            self.ctx.bus.log(f"target is low: altitude {alt:.0f}\u00b0 (seeing and extinction will suffer)", "warning")
+        return True
+
     def find_object(self):
         o = catalog.lookup(self.find.text())
         if o is None:
@@ -228,6 +247,8 @@ class MountPanel(QtWidgets.QWidget):
             ra, dec = self._target()
         except ValueError as e:
             self.ctx.error(str(e))
+            return
+        if not self._horizon_ok(ra, dec, "Goto"):
             return
         run_async(self.mount.goto, ra, dec, on_error=lambda e: self.ctx.error(f"goto: {e}"))
 
@@ -270,6 +291,8 @@ class MountPanel(QtWidgets.QWidget):
             ra, dec = self._target()
         except ValueError as e:
             self.ctx.error(str(e))
+            return
+        if not self._horizon_ok(ra, dec, "Center"):
             return
         self._start_solving(f"centring on {astro.hms(ra)} {astro.dms(dec)}...")
         self.solve_progress.setRange(0, 5)
