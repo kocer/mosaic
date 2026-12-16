@@ -83,8 +83,10 @@ def test_mount_panel_goto_on_sim(window):
     mp.connect_btn.click()
     assert wait_for(lambda: window.ctx.mount.connected)
     window.ctx.mount.port.slew_deg_s = 500
-    mp.ra_in.setText("05 35 17.3")
-    mp.dec_in.setText("-05 23 28")
+    mp.find.setText("orion nebula")
+    mp.find_object()
+    assert "M42" in mp.find_info.text(), mp.find_info.text()
+    assert mp.ra_in.text().startswith("05 35") and mp.dec_in.text().startswith("-05 23")
     mp.goto_btn.click()
     assert wait_for(lambda: mp.pos_ra.text().startswith("05h35m"), 10), mp.pos_ra.text()
     assert mp.pos_dec.text().startswith("-05°23'")

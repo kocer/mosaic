@@ -8,7 +8,7 @@ import re
 
 from PyQt6 import QtCore, QtWidgets
 
-from ...core import astro
+from ...core import astro, catalog
 from ..bridge import run_async
 
 _SEX = re.compile(r"^\s*([+-]?)\s*(\d+(?:\.\d*)?)(?:[\s:hd°*]+(\d+(?:\.\d*)?))?(?:[\s:m'′]+(\d+(?:\.\d*)?))?[\s\"s″]*$")
@@ -59,6 +59,22 @@ class MountPanel(QtWidgets.QWidget):
         self.slewing = QtWidgets.QLabel("")
         self.slewing.setObjectName("warn")
 
+        self.find = QtWidgets.QLineEdit()
+        self.find.setPlaceholderText("object: M42, NGC 7000, Pleiades ...")
+        self.find.returnPressed.connect(self.find_object)
+        self.find_info = QtWidgets.QLabel("")
+        self.find_info.setWordWrap(True)
+        names = []
+        for o in catalog.load():
+            if o.messier:
+                names.append(o.messier)
+            if o.common:
+                names.extend(n.strip() for n in o.common.split(",") if n.strip())
+        comp = QtWidgets.QCompleter(sorted(set(names), key=str.lower), self)
+        comp.setCaseSensitivity(QtCore.Qt.CaseSensitivity.CaseInsensitive)
+        comp.setFilterMode(QtCore.Qt.MatchFlag.MatchContains)
+        comp.activated.connect(lambda _: self.find_object())
+        self.find.setCompleter(comp)
         self.ra_in = QtWidgets.QLineEdit()
         self.ra_in.setPlaceholderText("RA  05 35 17.3  or  83.82 (deg), J2000")
         self.dec_in = QtWidgets.QLineEdit()
@@ -88,10 +104,12 @@ class MountPanel(QtWidgets.QWidget):
         pl.addRow("", self.slewing)
         tgt = QtWidgets.QGroupBox("Target")
         tl = QtWidgets.QGridLayout(tgt)
-        tl.addWidget(self.ra_in, 0, 0, 1, 2)
-        tl.addWidget(self.dec_in, 1, 0, 1, 2)
-        tl.addWidget(self.goto_btn, 2, 0)
-        tl.addWidget(self.sync_btn, 2, 1)
+        tl.addWidget(self.find, 0, 0, 1, 2)
+        tl.addWidget(self.find_info, 1, 0, 1, 2)
+        tl.addWidget(self.ra_in, 2, 0, 1, 2)
+        tl.addWidget(self.dec_in, 3, 0, 1, 2)
+        tl.addWidget(self.goto_btn, 4, 0)
+        tl.addWidget(self.sync_btn, 4, 1)
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(conn)
         lay.addWidget(pos)
@@ -113,7 +131,7 @@ class MountPanel(QtWidgets.QWidget):
         self.connect_btn.setText("Disconnect" if on else "Connect")
         self.connect_btn.setEnabled(True)
         self.port.setEnabled(not on)
-        for w in (self.goto_btn, self.sync_btn, self.stop_btn, self.time_btn, self.ra_in, self.dec_in):
+        for w in (self.goto_btn, self.sync_btn, self.stop_btn, self.time_btn):
             w.setEnabled(on)
         if not on:
             for w in (self.pos_ra, self.pos_dec, self.pos_altaz):
@@ -144,6 +162,25 @@ class MountPanel(QtWidgets.QWidget):
         if not 0 <= ra < 360 or not -90 <= dec <= 90:
             raise ValueError("coordinates out of range")
         return ra, dec
+
+    def find_object(self):
+        o = catalog.lookup(self.find.text())
+        if o is None:
+            hits = catalog.search(self.find.text(), limit=5)
+            self.find_info.setText("not found" + (": did you mean " + ", ".join(h.label for h in hits) if hits else ""))
+            return
+        self.ra_in.setText(astro.hms(o.ra).replace("h", " ").replace("m", " ").rstrip("s"))
+        self.dec_in.setText(astro.dms(o.dec).replace("\u00b0", " ").replace("'", " ").rstrip('"'))
+        size = f", {o.maj:g}'" if o.maj else ""
+        mag = f", mag {o.mag:g}" if o.mag is not None else ""
+        alt = ""
+        p = self.ctx.profile
+        if p.site_lat_deg is not None and p.site_lon_deg is not None:
+            now = _dt.datetime.now(_dt.timezone.utc)
+            a, _ = astro.altaz(*astro.j2000_to_jnow(o.ra, o.dec, now), now, p.site_lat_deg, p.site_lon_deg)
+            alt = f", altitude now {a:+.0f}\u00b0"
+        self.find_info.setText(f"{o.label} ({o.type_name}{mag}{size}{alt})")
+        self.ctx.target_name = o.messier or o.name
 
     def goto(self):
         try:
