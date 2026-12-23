@@ -109,6 +109,7 @@ def test_calibrate_and_abort_from_the_panel(window):
     assert wait_for(p.cal_btn.isEnabled)
     p.cal_btn.click()
     assert wait_for(lambda: p.cal_progress.format() == "done"), p.cal_info.text()
+    assert p.cal_info.text().startswith("calibrated: RA")
     cal = ctx.guider.calibration
     assert abs(cal.implied_rotation() - 15.0) < 1.5                     # the simulated telescope's camera angle
     assert "camera at 1" in p.cal_values["made"].text() and '"/s' in p.cal_values["dec"].text()
