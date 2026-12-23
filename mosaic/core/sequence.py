@@ -95,6 +95,19 @@ class Sequence:
         return cls.from_json(Path(path).read_text())
 
 
+@dataclass
+class SavedFrame:
+    """What a frame hook gets: the frame just saved and where the run stands."""
+    run: str                          # the run's camera owner token: one per run
+    sequence: Sequence
+    step: Step
+    frame: object                     # qhy178.Frame
+    image: object                     # ndarray
+    path: Path
+    more: bool                        # another frame of the run follows
+    cancel: threading.Event           # set when the run is aborted: return at once
+
+
 class SequenceBusy(RuntimeError):
     """The sequencer is running something, or its run belongs to another controller."""
 
@@ -110,6 +123,12 @@ class Sequencer:
     for another. A run started with a `controller` (MosaicRunner passes "mosaic") can only be
     paused, resumed, stopped or aborted by a caller naming the same controller; anyone else gets
     SequenceBusy.
+
+    `add_frame_hook(fn)`: fn(SavedFrame) is called on the run's thread after every saved frame
+    (after `sequence.saved`); the next exposure starts when it returns, so whatever it does (the
+    guider's correction, a dither and its settling) happens between exposures. A hook never touches
+    the camera, returns promptly once `cancel` is set, and cannot fail the run: its exceptions are
+    logged.
     """
     OWNER = "sequence"
 
@@ -125,6 +144,21 @@ class Sequencer:
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
+        self._frame_hooks = []
+
+    def add_frame_hook(self, fn):
+        """Returns a function that removes the hook."""
+        self._frame_hooks.append(fn)
+        return lambda: self._frame_hooks.remove(fn) if fn in self._frame_hooks else None
+
+    def _run_frame_hooks(self, saved: SavedFrame):
+        for fn in list(self._frame_hooks):
+            if self._abort.is_set():
+                return
+            try:
+                fn(saved)
+            except Exception as e:     # noqa: BLE001 - guiding trouble must not end the run
+                self.bus.log(f"frame hook failed: {type(e).__name__}: {e}", "error")
 
     def _set_state(self, state, sequence=None):
         self.state = state
@@ -228,6 +262,8 @@ class Sequencer:
                     self.bus.emit("sequence.progress", step_index=si, frame_index=fi, step_count=len(steps),
                                   frames_done=done, frames_total=total,
                                   eta_s=elapsed / done * (total - done))
+                    self._run_frame_hooks(SavedFrame(token, seq, step, frame, image, path,
+                                                     done < total and not self._stop.is_set(), self._abort))
             completed, message = True, f"sequence finished: {done} frames"
         except Exception as e:
             if isinstance(e, InterruptedError) or self._abort.is_set() or self._stop.is_set():
