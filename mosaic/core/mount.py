@@ -347,6 +347,13 @@ class SimLX200Port:
                 self._gap = min(self.dec_backlash_arcsec / 3600.0, max(0.0, self._gap + d))
         self._moves = [m for m in self._moves if m.end > now]
 
+    @property
+    def moving(self):
+        """An axis is turning (guide pulses and :M moves; not slews or tracking)."""
+        with self._lock:
+            self._advance(self.clock())
+            return bool(self._moves)
+
     def _rate_deg_s(self, rate):
         if rate == "S":
             return self.slew_deg_s

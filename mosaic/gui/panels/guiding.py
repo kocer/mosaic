@@ -32,7 +32,7 @@ class GuidingPanel(QtWidgets.QWidget):
         self._unit = ""
         body = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(body)
-        for box in (self._mount_box(), self._calibration_box(), self._sequence_box(), self._stream_box()):
+        for box in (self._calibration_box(), self._mount_box(), self._sequence_box(), self._stream_box()):
             lay.addWidget(box)
         lay.addStretch()
         scroll = QtWidgets.QScrollArea()
@@ -360,7 +360,7 @@ class GuidingPanel(QtWidgets.QWidget):
             self._update_buttons()
 
     def apply_theme(self):
-        """RA is a solid line, Dec dashed: in night mode both are red."""
+        """RA is a solid line, Dec dashed and dimmer: at night both are red."""
         c = self.ctx.colors
         dash = QtCore.Qt.PenStyle.DashLine
         self.plots.setBackground(c["base"])
@@ -372,13 +372,13 @@ class GuidingPanel(QtWidgets.QWidget):
                 p.getAxis(ax).setLabel(p.getAxis(ax).labelText)
         for line in self.zero_lines:
             line.setPen(pg.mkPen(c["border"]))
-        for curve, key, style in ((self.ra_curve, "accent", None), (self.dec_curve, "ok", dash)):
+        for curve, key, style in ((self.ra_curve, "accent", None), (self.dec_curve, "dim", dash)):
             curve.setPen(pg.mkPen(c[key], width=1.5, **({"style": style} if style else {})))
             curve.setSymbol("o")
             curve.setSymbolSize(4)
             curve.setSymbolPen(None)
             curve.setSymbolBrush(c[key])
         self.ra_sent.setPen(pg.mkPen(c["accent"], width=3))
-        self.dec_sent.setPen(pg.mkPen(c["ok"], width=3, style=dash))
+        self.dec_sent.setPen(pg.mkPen(c["dim"], width=3))
         self.legend.setText(f"<span style='color:{c['accent']}'>RA solid</span>  "
-                            f"<span style='color:{c['ok']}'>Dec dashed</span>")
+                            f"<span style='color:{c['dim']}'>Dec dashed</span>")

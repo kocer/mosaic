@@ -31,9 +31,9 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `camera.connected` | `info` (dict), `sim` (bool) | CameraDevice |
 | `camera.disconnected` | `reason` (str or None) | CameraDevice |
 | `camera.settings` | `settings` (qhy178.Settings) | CameraDevice |
-| `camera.frame` | `frame` (qhy178.Frame), `image` (ndarray), `source` ("live", "sequence", "pointing" or "planetary") | CameraDevice / Sequencer / Pointing / PlanetaryRecorder (at most `preview_fps` while recording) |
+| `camera.frame` | `frame` (qhy178.Frame), `image` (ndarray), `source` ("live", "sequence", "pointing", "planetary" or "guiding") | CameraDevice / Sequencer / Pointing / Guider (calibration) / PlanetaryRecorder (at most `preview_fps` while recording) |
 | `camera.error` | `message` | CameraDevice |
-| `camera.owner` | `owner` (token str or None: "live", "pointing", "sequence:<n>", "planetary:<n>"), `previous` (str or None); every change of the camera's owner | CameraDevice |
+| `camera.owner` | `owner` (token str or None: "live", "pointing", "sequence:<n>", "planetary:<n>", "guiding:<n>"), `previous` (str or None); every change of the camera's owner | CameraDevice |
 | `live.state` | `running` (bool) | CameraDevice |
 | `sequence.state` | `state` ("idle", "running", "paused", "stopping"), `sequence` | Sequencer |
 | `sequence.progress` | `step_index`, `frame_index`, `step_count`, `frames_done`, `frames_total`, `eta_s` | Sequencer |
@@ -53,6 +53,9 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `mount.position` | `ra`, `dec` (J2000), `ra_jnow`, `dec_jnow`, `slewing` (bool); every `poll_s` | MountDevice |
 | `mount.goto` | `ra`, `dec` (J2000 target); a slew was started (polling can miss a short one) | MountDevice |
 | `mount.error` | `message` | MountDevice |
+| `mount.stop` | (none): STOP was sent | MountDevice |
+| `mount.owner` | `owner` ("guiding:<n>" or None), `previous`; who may send guide moves (a goto or STOP sets it to None) | MountDevice |
+| `mount.guide` | `ra_ms` (east positive), `dec_ms` (north positive), `method` ("pulse" or "timed"), `owner`, `completed` (False: cut short); after the move | MountDevice |
 | `pointing.state` | `busy` (bool), `operation` ("solve", "sync", "center") | Pointing |
 | `pointing.progress` | `operation`, `iteration`, `max_iterations` (None outside centring), `stage` ("slewing", "settling", "exposing", "solving", "solved", "syncing"), `target_ra`, `target_dec`, `residual_arcsec`, `rotation_deg` (None until solved), `exposure_s` | Pointing |
 | `pointing.solved` | `solved` (pointing.Solved), `solution` (solver.Solution), `ra`, `dec` (J2000 of the sensor centre), `rotation_deg`, `flipped`, `scale_arcsec`, `binning` (None: an image of unknown binning), `source` ("camera" or "image"), `mount_offset_arcsec` (None without a mount), `image` | Pointing |
@@ -74,6 +77,13 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `planetary.progress` | `fraction` (0..1), `message` | PlanetaryRunner |
 | `planetary.record` | `state` ("running", "done", "failed", "cancelled": stopped), `message`, `path` (the SER), `stats` (dict: `frames`, `seconds`, `fps`, `frame_period_s`, `expected_frames`, `dropped`, `sequence_gaps`, `missing`, `resyncs`, `width`, `height`, `ephemeris`, ...; None while running) | PlanetaryRecorder |
 | `planetary.record_progress` | `frames`, `elapsed_s`, `fps`, `dropped`, `total_frames` (limit or None), `duration_s` (limit or None); at most 4 a second | PlanetaryRecorder |
+| `guide.settings` | `settings` (GuideSettings) | Guider |
+| `guide.state` | `source` ("calibration", "sequence", "roi"), `state` ("running", "done", "stopped": by the user, a goto or STOP; "aborted", "lost": target lost or error out of bounds; "failed"), `message` | Guider |
+| `guide.progress` | calibration: `stage` ("reference", "east", "west", "north", "south"), `step`, `steps`, `fraction` (0..1), `dx`, `dy` (image shift so far, px) | Guider |
+| `guide.calibration` | `calibration` (dict or None), `reason` ("measured", "matched", "rotated", "invalid"), `message` | Guider |
+| `guide.frame` | a measured frame: `source` ("sequence", "roi"), `index`, `time` (epoch), `ok` (False: target not found, see `message`; the numbers are None), `dx`, `dy` (error, unbinned px), `ra`, `dec` (error along the axes in `unit`: "arcsec", or "px" when the image scale is unknown), `rms_ra`, `rms_dec`, `rms_total` (last 200 frames, frames still settling left out); sequences also `aim` (dither offset, px), `settled` (None: no dither pending), `path` | Guider |
+| `guide.correction` | `source`, `index`, `time`, `ra_ms`, `dec_ms` (sent; 0: none needed), `reason` ("drift", "dither", "roi"), `skipped` (why the mount refused, or "") | Guider |
+| `guide.dither` | `state` ("moving", "settled", "unsettled"), `dx`, `dy` (the new aim, px from the first frame), `error_px` (None while moving) | Guider |
 | `log` | `level` ("info", "warning", "error"), `message` | anyone |
 
 ## Core modules (phase 1)
@@ -283,6 +293,42 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   `<video>.ser.json` with target, settings, ephemeris and these numbers). Videos go to
   `<storage root>/<night>/<target>/SER/`.
 
+## Core modules (phase 6: guiding with the imaging camera)
+
+* `core/mount.py`: `MountDevice.guide(owner, ra_ms, dec_ms, cancel)` is the only way to send guide
+  moves. It needs the mount held (`acquire`/`release`, `mount.owner`), refuses while the mount slews
+  (`MountBusy`) and blocks until the move is over. The holder ranks below everyone's slews: `goto`
+  and `stop` cut its move short, send the stop commands first, and take the mount away. Position
+  polling waits during a move. `guide_method`: "pulse" (`:Mg`, the hand box times the move; not
+  confirmed on the AudioStar) or "timed" (`:RG#`, `:M<dir>#` ... `:Q<dir>#`, timed here; expected
+  scatter about +-15 ms, 0.1" at 0.5x sidereal; the hand box's part of it is an assumption).
+  LX200 commands of this kind are never answered, so the method cannot be detected: it is the
+  setting `"method"` in `<config>/guiding.json`, and the Method box of the Guiding panel.
+  Calibration fails with a hint to switch when the stars do not move. `SimLX200Port` turns its axes
+  over the real duration of a move and can add Dec backlash, periodic error, timing scatter and a
+  firmware that ignores `:Mg`; `clock` runs it on simulated time.
+* `core/sequence.py`: `Sequencer.add_frame_hook(fn)`: fn(`SavedFrame`) runs on the sequence's thread
+  after each saved frame and the next exposure waits for it. This is the handshake for corrections
+  and dithers: the hook never needs the camera, sees the run's abort event, and cannot fail the run.
+* `core/guidecal.py`: `Calibration` (image shift per second of guiding east and north; axis angles,
+  rates, orthogonality, mirroring, backlash; RA scaled by cos(dec)) and `Calibrator` (steps east and
+  west, north until the gears engage and N more, then south; steady drift and the backlash are
+  unknowns of the least-squares fit). It belongs to the binning and guide method it was made with
+  (another one: calibrate again) and to the camera rotation, which its RA axis implies: a plate
+  solution of a camera frame more than 1.5 deg away turns it, one that is mirrored differently
+  invalidates it. A camera turned without a new solution goes unnoticed until the errors grow.
+* `core/guiding.py`: `Guider`. Sequences: each LIGHT frame is registered to the run's first; the
+  offset gives one capped proportional correction before the next exposure (Dec reverses only for an
+  error above `dec_reversal_px` and then gets the backlash added); every `dither_every` frames the
+  aim moves to a random point within `dither_px` of the first frame's position, the sequence waits
+  `settle_s`, and the next light frame tells whether it settled. A new ROI or binning starts a new
+  reference. Streams: planetary recordings (their preview frames, `preview_fps`), live view or
+  `guide_stream(FrameStream)`: the newest frame is measured on the guider's own thread (planet disc
+  or star centroid) and the median position is steered back every `roi_interval_s`; frames exposed
+  before the last correction ended are skipped. Guiding stops with a `guide.state` event when the
+  target is lost, the error exceeds `max_error_px` or grows over 4 corrected frames, and on a goto
+  or STOP; the sequence or recording itself goes on. Movement within an exposure is not corrected.
+
 ## GUI (phase 1)
 
 Main window with dockable, persistent panels: image viewer (pyqtgraph: GPU LUT, histogram and
@@ -343,6 +389,14 @@ from the last plate solution), reference time (weighted mean or chosen), combine
 Record controls follow `camera.owner`, the camera connection and `mosaic.state`; colours come
 only from the theme.
 
+Phase 6 additions: the Guiding panel (Tools > Guiding..., tabbed with Camera and Mount): calibration
+(exposure, field/star/planet, step; progress, abort; axis angles, rates in px/s and "/s,
+orthogonality error, backlash, what it was made for), the correction settings with the method
+choice, drift correction and dithering of sequences, guiding during recordings and on live view, a
+plot of the RA and Dec errors with the corrections sent below it, RMS in arcsec, "Stop guiding".
+Every control edits `GuideSettings` through `Guider.update`. RA is solid, Dec dashed and dimmer (at
+night both are red).
+
 ## Later phases
 
 2. Mount (Meade LX200 protocol: goto, sync, pulse guide) and plate solving (astrometry.net, then
@@ -356,4 +410,5 @@ only from the theme.
    WCS, background matching, seam blending). Assembly done: see "Core modules (phase 4)".
 5. Planetary: lucky imaging (quality ranking, multi-point alignment, stacking, wavelets) and
    derotation of rotating planets. Done: see "Core modules (phase 5)".
-6. Guiding (drift from plate solving; ROI guiding with the main camera).
+6. Guiding with the main camera (drift correction between frames, ROI guiding). Done on simulators:
+   see "Core modules (phase 6)"; the guide commands are still to be confirmed on the AudioStar.

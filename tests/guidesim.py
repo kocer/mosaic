@@ -94,10 +94,6 @@ class Bench:
         self.sequencer.start(self.sequence(frames, **kw))
         assert self.sequencer.wait(timeout), "the sequence did not end"
 
-    def offset_px(self, ref):
-        """How far the telescope really points from J2000 `ref` = (ra, dec), in pixels."""
-        return astro.separation_deg(*self.pointing(), *ref) * 3600 / self.optics.scale_arcsec
-
     def pointing(self):
         return astro.jnow_to_j2000(*self.port.true_radec(), dt.datetime.now(dt.timezone.utc))
 

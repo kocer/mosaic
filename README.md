@@ -26,10 +26,12 @@ Not affiliated with or endorsed by QHYCCD or Meade.
 | Stacking | Star-triangle registration with RANSAC, OpenCV warping, calibrated and normalised weighted stacking (average, median, kappa-sigma, winsorized), live stacking during a sequence |
 | Mosaics | Panel layout on the tangent plane (overlap measured on the sky), auto-size to an object, resumable panel-by-panel capture with centring; assembly by reprojection onto one TAN frame with background matching and feathered blending |
 | Planetary | SER recording with an automatic ROI around the planet and dropped-frame report; lucky imaging (quality ranking, sub-pixel global and multi-point alignment, stacking) streamed through memory-mapped videos in worker processes; wavelet and Richardson-Lucy sharpening with live preview; derotation of Jupiter, Saturn and Mars from a built-in ephemeris |
+| Guiding | With the imaging camera, no guide scope: calibration of the axes with backlash measurement, drift correction and dithering between light frames, keeping a planet or star in place during recordings; pulse guiding or host-timed moves; error plot with RMS. The guide commands are not yet confirmed on a real AudioStar |
 
 Measured on simulated data: plate solving 1 s with hints, 12 s blind; centring from a 0.5 deg
 pointing error to < 10" in 2 iterations; mosaic assembly places stars within 0.01 px and
-assembles a 3x3 full-resolution mosaic (41 MP) in about 6 s. Details in
+assembles a 3x3 full-resolution mosaic (41 MP) in about 6 s; drift correction keeps a mount that
+wanders off by 40" in 20 minutes within 8". Details in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Install (Debian/Ubuntu)

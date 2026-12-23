@@ -83,7 +83,7 @@ def test_settings_events_and_theme(window):
         return QtGui.QColor(curve.opts["pen"].color()).name()
     assert pen(p.ra_curve) == ctx.colors["accent"]
     window.set_night(True)
-    assert pen(p.ra_curve) == ctx.colors["accent"] and pen(p.dec_curve) == ctx.colors["ok"]
+    assert pen(p.ra_curve) == ctx.colors["accent"] and pen(p.dec_curve) == ctx.colors["dim"]
     assert p.plots.backgroundBrush().color().name() == ctx.colors["base"]
     window.set_night(False)
 
