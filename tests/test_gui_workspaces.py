@@ -48,9 +48,22 @@ def test_each_workspace_keeps_the_centre_and_its_own_docks(window):  # noqa: F81
 @pytest.mark.parametrize("name", [CAPTURE, PLAN])
 def test_side_panels_fit_their_column(window, name):  # noqa: F811
     """No sideways scrolling: a button like Abort must never sit outside the column."""
-    room = WORKSPACES[name][1] - 20                 # vertical scroll bar
-    wide = {t: window.docks[t].widget().widget().minimumSizeHint().width() for t in window.workspaces.members(name)}
-    assert not {t: w for t, w in wide.items() if w > room}, room
+    window.workspaces.switch(name)
+    resize(window, 1366, 768)
+    for title in window.workspaces.members(name):
+        window.workspaces.show_dock(title)
+        settle()
+        assert window.docks[title].widget().horizontalScrollBar().maximum() == 0, title
+        assert window.docks[title].width() <= 0.35 * window.width(), title
+
+
+def test_side_column_grows_with_the_font(window):  # noqa: F811
+    window.setStyleSheet("* { font-size: 13pt; }")
+    resize(window, 1366, 768)
+    for title in window.workspaces.members(CAPTURE):
+        window.workspaces.show_dock(title)
+        settle()
+        assert window.docks[title].widget().horizontalScrollBar().maximum() == 0, title
 
 
 def test_flow_row_wraps_and_skips_hidden_widgets(window):  # noqa: F811

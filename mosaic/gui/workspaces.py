@@ -12,7 +12,8 @@ from PyQt6 import QtCore, QtWidgets
 
 _AREA = QtCore.Qt.DockWidgetArea
 CAPTURE, PLAN, PROCESS = "Capture", "Plan", "Process"
-# name -> (side, default width: px if > 1, else a fraction of the window, docks as tabs in this order)
+# name -> (side, default width: px if > 1 (more if the font makes a panel wider), else a fraction of
+# the window, docks as tabs in this order)
 WORKSPACES = {
     CAPTURE: (_AREA.LeftDockWidgetArea, 380, ("Camera", "Mount", "Sequence", "Guiding", "Planetary")),
     PLAN: (_AREA.RightDockWidgetArea, 430, ("Mosaic", "Mount")),
@@ -127,7 +128,12 @@ class Workspaces(QtCore.QObject):
         """Give the side column its default width (needs a laid-out window to take effect)."""
         width = WORKSPACES[self.current][1]
         total = self.window.width()
-        px = width if width > 1 else width * total
+        if width > 1:
+            bar = self.window.style().pixelMetric(QtWidgets.QStyle.PixelMetric.PM_ScrollBarExtent)
+            px = max([width] + [self.docks[t].widget().widget().minimumSizeHint().width() + bar + 4
+                                for t in self.members(self.current) if isinstance(self.docks[t].widget(), PanelScroll)])
+        else:
+            px = width * total
         self.window.resizeDocks([self.docks[self.members(self.current)[0]]], [int(min(px, MAX_SIDE * total))],
                                 QtCore.Qt.Orientation.Horizontal)
 
