@@ -321,7 +321,8 @@ class GuidingPanel(QtWidgets.QWidget):
             else:
                 self.cal_progress.setValue(100 if d["state"] == "done" else 0)
                 self.cal_progress.setFormat(d["state"])
-            self.cal_info.setText(d["message"])
+            if d["message"]:                        # "done" has none: guide.calibration described it
+                self.cal_info.setText(d["message"])
         else:
             self.state.setText(f"{names[d['source']]}: {d['state']}" + (f", {d['message']}" if d["message"] else ""))
             if d["state"] == "running":
