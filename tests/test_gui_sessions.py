@@ -40,7 +40,7 @@ def wait_for(cond, timeout=20.0):
 def test_sessions_panel(window, tmp_path):
     ctx = window.ctx
     sp = window.sessions_panel
-    window.docks["Sessions"].raise_()
+    window.workspaces.show_dock("Sessions")
     assert wait_for(lambda: ctx.library.root is not None)
     window.camera_panel.connect_btn.click()
     assert wait_for(lambda: ctx.device.connected), "did not connect"

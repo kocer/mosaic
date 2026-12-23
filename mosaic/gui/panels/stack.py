@@ -160,7 +160,6 @@ class StackPanel(QtWidgets.QWidget):
         ll.addLayout(row)
         ll.addWidget(self.live_last)
         lay.addWidget(lbox)
-        self.setMinimumWidth(460)
 
         ctx.bridge.event.connect(self.on_event)
         self._method_changed(self.method.currentText())

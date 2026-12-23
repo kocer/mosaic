@@ -32,6 +32,10 @@ pointing error to < 10" in 2 iterations; mosaic assembly places stars within 0.0
 assembles a 3x3 full-resolution mosaic (41 MP) in about 6 s. Details in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+The window has three workspaces: **Capture** (live image, camera, mount, sequence), **Plan** (sky
+map and mosaic planning) and **Process** (sessions, calibration, stacking, assembly, planetary).
+Each remembers its own layout; switch with the tabs or Ctrl+1/2/3.
+
 ## Install (Debian/Ubuntu)
 
 ```sh

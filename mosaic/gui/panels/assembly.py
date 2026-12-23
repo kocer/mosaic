@@ -163,7 +163,6 @@ class AssemblyPanel(QtWidgets.QWidget):
         row.addWidget(self.export_btn)
         lay.addLayout(row)
         lay.addWidget(self.info)
-        self.setMinimumWidth(460)
 
         ctx.bridge.event.connect(self.on_event)
         self._centre_toggled(True)

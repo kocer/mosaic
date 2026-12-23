@@ -20,6 +20,7 @@ from ...core.mosaicplan import (CORNERS, MosaicPlan, estimate, footprint, panel_
 from ...core.mosaicrun import Progress, progress_path
 from ...core.storage import safe_name
 from ..bridge import run_async
+from ..flow import FlowRow
 from .mount import parse_sexagesimal
 
 COLS = ["#", "Panel", "State", "Frames", "Centring"]
@@ -425,7 +426,7 @@ class MosaicPanel(QtWidgets.QWidget):
         r.addWidget(self.tolerance, 0, 1)
         r.addWidget(QtWidgets.QLabel("Solve exp."), 0, 2)
         r.addWidget(self.solve_exposure, 0, 3)
-        buttons = QtWidgets.QHBoxLayout()
+        buttons = FlowRow()
         for b in (self.run_btn, self.pause_btn, self.abort_btn, self.skip_btn, self.redo_btn, self.retry_btn,
                   self.reset_btn):
             buttons.addWidget(b)
@@ -441,18 +442,9 @@ class MosaicPanel(QtWidgets.QWidget):
         cl.addWidget(check_box)
         cl.addWidget(run_box)
         cl.addStretch()
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(controls)
-        split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
-        split.addWidget(self.map)
-        split.addWidget(scroll)
-        split.setStretchFactor(0, 1)
-        split.setStretchFactor(1, 1)
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(2, 2, 2, 2)
-        lay.addWidget(split)
-        self.setMinimumWidth(480)
+        lay.addWidget(controls)     # the main window shows self.map in its centre
 
         self.apply_theme()
         ctx.bridge.event.connect(self.on_event)

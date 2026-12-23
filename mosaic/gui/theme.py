@@ -41,6 +41,9 @@ def stylesheet(c):
     QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTableWidget, QTreeView, QListView {{
         background: {c['base']}; border: 1px solid {c['border']}; border-radius: 3px; padding: 2px; }}
     QHeaderView::section {{ background: {c['alt']}; border: none; padding: 3px; color: {c['dim']}; }}
+    QTabWidget::pane {{ border: 1px solid {c['border']}; background: {c['window']}; }}
+    QTabBar#workspaces::tab {{ padding: 6px 18px; color: {c['dim']}; border: none; border-bottom: 2px solid transparent; }}
+    QTabBar#workspaces::tab:selected {{ color: {c['text']}; font-weight: bold; border-bottom-color: {c['accent']}; }}
     QProgressBar {{ border: 1px solid {c['border']}; border-radius: 3px; text-align: center; background: {c['base']}; }}
     QProgressBar::chunk {{ background: {c['highlight']}; }}
     QStatusBar {{ color: {c['dim']}; }}

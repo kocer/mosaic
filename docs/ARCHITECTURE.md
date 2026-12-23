@@ -285,7 +285,15 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 
 ## GUI (phase 1)
 
-Main window with dockable, persistent panels: image viewer (pyqtgraph: GPU LUT, histogram and
+Three workspaces (`gui/workspaces.py`; tabs, Ctrl+1..3), each with its own docks and remembered
+layout: Capture (image; camera, mount, sequence, planetary), Plan (sky map in the centre; mosaic,
+mount) and Process (image; sessions, calibration, stack, mosaic assembly, planetary). A new panel
+is added with `MainWindow._dock` and listed in `WORKSPACES`. Panels sit in scroll areas, so they
+never set the window's minimum size; `tests/test_gui_workspaces.py` checks that the image keeps
+half the window at 1366x768 and that side panels fit their column (`gui/flow.py` has a wrapping
+button row). The log is hidden until an error or its status-bar button opens it.
+
+Dockable, persistent panels: image viewer (pyqtgraph: GPU LUT, histogram and
 levels, zoom/pan, crosshair, star overlay with HFR), camera panel (connect, settings, live),
 sequence panel (steps table, run/pause/abort, progress), calibration panel (master library with
 match status for the current camera settings, build from files/folder or from the sequence step
@@ -306,7 +314,7 @@ the mount slews or a frame of another size arrives); the Equipment dialog offers
 that the last solved scale implies. The camera panel's simulated camera can show "random stars"
 or "sky at the simulated mount" (`mosaic --sim --sky`).
 
-Phase 4 additions: Mosaic panel (Tools > Plan a mosaic..., tabbed with the right-hand panels): a
+Phase 4 additions: Mosaic panel (Tools > Plan a mosaic..., in the Plan workspace): a
 gnomonic sky map around the plan centre in degrees (east left, north up) with catalogue ellipses
 and labels, optional index stars (query-starkd through the shared `StarCatalogue`, off the GUI
 thread, cached), the panels numbered in shooting order and coloured by state from the theme

@@ -16,6 +16,7 @@ from ...core.planetary import PlanetaryOptions, default_output
 from ...core.planetcapture import PLANETS, RecordSettings
 from ...core.ser import SerError, SerReader
 from ..bridge import run_async
+from ..flow import FlowRow
 
 AP_CHOICES = [("automatic", None), ("global only", 0), ("24 px", 24), ("32 px", 32), ("48 px", 48), ("64 px", 64),
               ("96 px", 96), ("128 px", 128)]
@@ -97,7 +98,7 @@ class RecordTab(QtWidgets.QWidget):
         form.addRow("Exposure", self.exposure)
         form.addRow("Gain", self.gain)
         form.addRow("Depth", self.bits)
-        row = QtWidgets.QHBoxLayout()
+        row = FlowRow()
         row.addWidget(self.find_btn)
         row.addWidget(self.full_btn)
         row.addWidget(self.margin)
@@ -329,17 +330,15 @@ class ProcessTab(QtWidgets.QWidget):
         box = QtWidgets.QGroupBox("Sharpening (live preview)")
         bl = QtWidgets.QVBoxLayout(box)
         bl.addLayout(sgrid)
-        rrow = QtWidgets.QHBoxLayout()
+        rrow = FlowRow()
         rrow.addWidget(QtWidgets.QLabel("Richardson-Lucy"))
         rrow.addWidget(self.rl_iter)
         rrow.addWidget(self.rl_sigma)
-        rrow.addStretch()
         rrow.addWidget(self.reset_btn)
         bl.addLayout(rrow)
-        srow = QtWidgets.QHBoxLayout()
+        srow = FlowRow()
         srow.addWidget(self.save_btn)
         srow.addWidget(self.fmt)
-        srow.addStretch()
         srow.addWidget(self.to_derot_btn)
         bl.addLayout(srow)
         lay.addWidget(box)
@@ -553,6 +552,7 @@ class DerotateTab(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QFormLayout()
         form.addRow("Planet", self.planet)
+        self.period.setWordWrap(True)
         form.addRow("", self.period)
         lay.addLayout(form)
         lay.addWidget(self.table, 1)
@@ -562,14 +562,14 @@ class DerotateTab(QtWidgets.QWidget):
         row.addStretch()
         lay.addLayout(row)
         form = QtWidgets.QFormLayout()
-        orow = QtWidgets.QHBoxLayout()
+        orow = FlowRow()
         orow.addWidget(self.north)
         orow.addWidget(self.mirrored)
         form.addRow("North on screen", orow)
         form.addRow("", self.solution_btn)
-        trow = QtWidgets.QHBoxLayout()
+        trow = FlowRow()
         trow.addWidget(self.mean_time)
-        trow.addWidget(self.ref_time, 1)
+        trow.addWidget(self.ref_time)
         form.addRow("Reference time", trow)
         lay.addLayout(form)
         row = QtWidgets.QHBoxLayout()
@@ -733,6 +733,7 @@ class PlanetaryPanel(QtWidgets.QWidget):
         super().__init__(parent)
         self.ctx = ctx
         self.tabs = QtWidgets.QTabWidget()
+        self.tabs.setDocumentMode(True)
         self.record_tab = RecordTab(self)
         self.process_tab = ProcessTab(self)
         self.derot_tab = DerotateTab(self)
@@ -742,7 +743,6 @@ class PlanetaryPanel(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.tabs)
-        self.setMinimumWidth(420)
         ctx.bridge.event.connect(self.on_event)
 
     def viewer(self):

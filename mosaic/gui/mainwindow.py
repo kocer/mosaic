@@ -37,6 +37,7 @@ from .panels.sequence import SequencePanel
 from .panels.sessions import SessionsPanel
 from .panels.stack import StackPanel
 from .viewer import STRETCHES, Viewer
+from .workspaces import CAPTURE, PLAN, PROCESS, WORKSPACES, PanelScroll, Workspaces, guard_wheel
 
 
 class Context:
@@ -198,10 +199,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(f"mosaic {__version__}")
         self.settings = QtCore.QSettings("mosaic", "mosaic")
         self._fps_times = []
+        self._shown = False
 
         self.viewer = Viewer()
         self.viewer.set_overlay_color(ctx.colors["accent"])
-        self.setCentralWidget(self.viewer)
         self.viewer.hovered.connect(self._hovered)
         self.viewer.stars_measured.connect(self._stars)
 
@@ -217,31 +218,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.assembly_panel = AssemblyPanel(ctx)
         self.planetary_panel = PlanetaryPanel(ctx)
         self.docks = {}
-        self._dock("Camera", self.camera_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
-        self._dock("Mount", self.mount_panel, QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
-        self.tabifyDockWidget(self.docks["Camera"], self.docks["Mount"])
-        self.docks["Camera"].raise_()
-        self._dock("Sequence", self.sequence_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
-        self._dock("Calibration", self.calibration_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
-        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Calibration"])
-        self.docks["Sequence"].raise_()
-        self._dock("Sessions", self.sessions_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
-        self._dock("Log", self.log_panel, QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
-        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Sessions"])
-        self._dock("Stack", self.stack_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
-        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Stack"])
-        self._dock("Mosaic", self.mosaic_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
-        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Mosaic"])
-        self._dock("Mosaic assembly", self.assembly_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
-        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Mosaic assembly"])
-        self._dock("Planetary", self.planetary_panel, QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
-        self.tabifyDockWidget(self.docks["Sequence"], self.docks["Planetary"])
-        self.docks["Sequence"].raise_()
+        for title, panel in (("Camera", self.camera_panel), ("Mount", self.mount_panel),
+                             ("Sequence", self.sequence_panel), ("Sessions", self.sessions_panel),
+                             ("Calibration", self.calibration_panel), ("Stack", self.stack_panel),
+                             ("Mosaic", self.mosaic_panel), ("Mosaic assembly", self.assembly_panel),
+                             ("Planetary", self.planetary_panel), ("Log", self.log_panel)):
+            self._dock(title, panel)
+        # the sky map fills the centre in Plan; everywhere else the image does
+        self.centre = QtWidgets.QStackedWidget()
+        self.centre.addWidget(self.viewer)
+        self.centre.addWidget(self.mosaic_panel.map)
+        self.setCentralWidget(self.centre)
+        self.workspaces = Workspaces(self, self.docks, self.settings)
+        self.workspaces.changed.connect(self._workspace_changed)
 
         self.pix_label = QtWidgets.QLabel()
         self.fps_label = QtWidgets.QLabel()
         self.star_label = QtWidgets.QLabel()
         sb = self.statusBar()
+        log_btn = QtWidgets.QToolButton()
+        log_btn.setDefaultAction(self.docks["Log"].toggleViewAction())
+        log_btn.setAutoRaise(True)
+        sb.addPermanentWidget(log_btn)
         for w in (self.star_label, self.fps_label, self.pix_label):
             sb.addPermanentWidget(w)
 
@@ -249,25 +247,49 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_menus()
         ctx.bridge.event.connect(self.on_event)
         geo = self.settings.value("geometry")
-        if geo is not None:
-            self.restoreGeometry(geo)
-            self.restoreState(self.settings.value("state"))
-        else:
-            self.resize(1500, 950)
+        if geo is None or not self.restoreGeometry(geo):
+            room = QtGui.QGuiApplication.primaryScreen().availableSize()
+            self.resize(min(1500, room.width()), min(950, room.height()))
+        start = self.settings.value("workspace/current")
+        self.workspaces.switch(start if start in WORKSPACES else CAPTURE)
         if self.settings.value("night", False, type=bool):
             self.night_action.setChecked(True)
         ctx.bus.log(f"mosaic {__version__} ready; frames are saved under {ctx.profile.storage_root}")
 
-    def _dock(self, title, widget, area):
+    def _dock(self, title, panel):
         d = QtWidgets.QDockWidget(title, self)
         d.setObjectName(f"dock_{title}")
-        d.setWidget(widget)
-        self.addDockWidget(area, d)
+        guard_wheel(panel)
+        d.setWidget(PanelScroll(panel))
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, d)
         self.docks[title] = d
         return d
 
+    def _workspace_changed(self, name):
+        planning = name == PLAN
+        self.centre.setCurrentWidget(self.mosaic_panel.map if planning else self.viewer)
+        self.view_toolbar.setVisible(not planning)      # it acts on the image
+
+    def show_viewer(self):
+        """Make the image visible (Plan shows the sky map instead)."""
+        if self.workspaces.current == PLAN:
+            self.workspaces.switch(PROCESS)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not self._shown:             # dock widths only stick once the window has its real size
+            self._shown = True
+            if self.settings.value(f"workspace/{self.workspaces.current}") is None:
+                QtCore.QTimer.singleShot(0, self.workspaces.resize_side)
+
     def _build_toolbar(self):
-        tb = self.addToolBar("View")
+        ws = self.addToolBar("Workspaces")
+        ws.setObjectName("toolbar_workspaces")
+        ws.setMovable(False)
+        ws.addWidget(self.workspaces.bar)
+        for i, name in enumerate(WORKSPACES):
+            QtGui.QShortcut(f"Ctrl+{i + 1}", self, activated=lambda n=name: self.workspaces.switch(n))
+        tb = self.view_toolbar = self.addToolBar("View")
         tb.setObjectName("toolbar_view")
         tb.setMovable(False)
         self.stretch = QtWidgets.QComboBox()
@@ -320,7 +342,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.night_action.setShortcut("Ctrl+N")
         self.night_action.toggled.connect(self.set_night)
         rl = v.addAction("Reset layout")
-        rl.triggered.connect(self.reset_layout)
+        rl.triggered.connect(self.workspaces.reset)
         t = m.addMenu("&Tools")
         pr = t.addAction("Equipment and site...")
         pr.triggered.connect(self.edit_profile)
@@ -357,43 +379,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.planetary_panel.apply_theme()
         self.settings.setValue("night", on)
 
-    def reset_layout(self):
-        L, R, B = (QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, QtCore.Qt.DockWidgetArea.RightDockWidgetArea,
-                   QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
-        areas = {"Camera": L, "Mount": L, "Sequence": R, "Calibration": R, "Sessions": R, "Stack": R,
-                 "Mosaic": R, "Mosaic assembly": R, "Planetary": R, "Log": B}
-        for title, d in self.docks.items():
-            d.setFloating(False)
-            d.show()
-            self.addDockWidget(areas.get(title, R), d)
-        groups = {}
-        for title, area in areas.items():
-            if title in self.docks:
-                groups.setdefault(area, []).append(self.docks[title])
-        for docks in groups.values():
-            for d in docks[1:]:
-                self.tabifyDockWidget(docks[0], d)
-            docks[0].raise_()
-
     def show_stack_panel(self):
-        d = self.docks["Stack"]
-        d.show()
-        d.raise_()
+        self.workspaces.show_dock("Stack")
 
     def show_mosaic_panel(self):
-        d = self.docks["Mosaic"]
-        d.show()
-        d.raise_()
+        self.workspaces.show_dock("Mosaic")
 
     def show_assembly_panel(self):
-        d = self.docks["Mosaic assembly"]
-        d.show()
-        d.raise_()
+        self.workspaces.show_dock("Mosaic assembly")
 
     def show_planetary_panel(self):
-        d = self.docks["Planetary"]
-        d.show()
-        d.raise_()
+        self.workspaces.show_dock("Planetary")
 
     def edit_profile(self):
         if ProfileDialog(self.ctx.profile, self, solved=self.ctx.pointing.last).exec():
@@ -421,6 +417,7 @@ class MainWindow(QtWidgets.QMainWindow):
             binning = max(1, int(hdr.get("XBINNING", 1)))
         except (TypeError, ValueError):
             binning = 1
+        self.show_viewer()
         self.viewer.show_frame(img, binning=binning)
         self.statusBar().showMessage(path, 5000)
 
@@ -466,6 +463,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 fps = (len(self._fps_times) - 1) / (self._fps_times[-1] - self._fps_times[0])
                 f = data["frame"]
                 self.fps_label.setText(f"{data['source']}  {fps:.1f} fps  exp {f.exposure_us / 1e3:.1f} ms  ")
+        elif topic == "log":
+            if data["level"] == "error":        # hidden by default: an error brings it up
+                self.docks["Log"].show()
         elif topic == "calibration.frame":
             if self.ctx.live_calibration.enabled:
                 self.viewer.show_frame(data["image"], data["frame"])
@@ -510,7 +510,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, e):
         self.settings.setValue("geometry", self.saveGeometry())
-        self.settings.setValue("state", self.saveState())
+        self.workspaces.save()
         try:
             self.ctx.mosaic_runner.abort()
             self.ctx.mosaic_runner.wait(10)

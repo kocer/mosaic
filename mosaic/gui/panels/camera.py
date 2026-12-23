@@ -79,10 +79,10 @@ class CameraPanel(QtWidgets.QWidget):
         cl.addWidget(self.status)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.sim)
-        row.addWidget(self.sim_source)
         row.addStretch()
         row.addWidget(self.connect_btn)
         cl.addLayout(row)
+        cl.addWidget(self.sim_source)
 
         self.settings_box = QtWidgets.QGroupBox("Settings")
         form = QtWidgets.QFormLayout(self.settings_box)

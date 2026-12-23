@@ -7,6 +7,8 @@ from PyQt6 import QtCore, QtWidgets
 
 from ...core.sequence import Sequence, Step
 from ...core.storage import FRAME_TYPES
+from ..flow import FlowRow
+from ..workspaces import guard_wheel
 from .camera import ROI_PRESETS
 
 COLS = ["", "Type", "Count", "Exposure s", "Gain", "Offs", "Bits", "Bin", "Region"]
@@ -30,7 +32,6 @@ class SequencePanel(QtWidgets.QWidget):
         hh.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(len(COLS) - 1, QtWidgets.QHeaderView.ResizeMode.Stretch)
         self.table.verticalHeader().setDefaultSectionSize(26)
-        self.setMinimumWidth(560)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
 
         add = QtWidgets.QPushButton("Add step")
@@ -61,12 +62,7 @@ class SequencePanel(QtWidgets.QWidget):
 
         top = QtWidgets.QFormLayout()
         top.addRow("Target", self.target)
-        edit = QtWidgets.QHBoxLayout()
-        for b in (add, rm, up, down):
-            edit.addWidget(b)
-        edit.addStretch()
-        edit.addWidget(load)
-        edit.addWidget(save)
+        edit = FlowRow(add, rm, up, down, load, save)
         run = QtWidgets.QHBoxLayout()
         run.addWidget(self.run_btn)
         run.addWidget(self.pause_btn)
@@ -131,6 +127,7 @@ class SequencePanel(QtWidgets.QWidget):
         exp.setDecimals(3)
         for col, w in enumerate((on, ftype, count, exp, gain, offset, bits, binning, region)):
             self.table.setCellWidget(row, col, w)
+            guard_wheel(w)
 
     def step_at(self, row) -> Step:
         w = [self.table.cellWidget(row, c) for c in range(len(COLS))]

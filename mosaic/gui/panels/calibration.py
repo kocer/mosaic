@@ -201,7 +201,6 @@ class CalibrationPanel(QtWidgets.QWidget):
         live.addStretch()
         lay.addLayout(live)
         lay.addWidget(self.match_label)
-        self.setMinimumWidth(520)
 
         self._timer = QtCore.QTimer(self)          # ages change while the night goes on
         self._timer.timeout.connect(self.refresh)

@@ -67,6 +67,9 @@ def linear_lut(n=256, red=False):
     return np.stack([v, np.zeros_like(v), np.zeros_like(v)], axis=1) if red else np.stack([v, v, v], axis=1)
 
 
+HIST_HEIGHT = 80        # px; the histogram is a strip under the image
+
+
 class Viewer(QtWidgets.QWidget):
     hovered = QtCore.pyqtSignal(object)          # (x, y, value) or None
     stars_measured = QtCore.pyqtSignal(object)   # list of analysis.Star (image coordinates)
@@ -88,9 +91,14 @@ class Viewer(QtWidgets.QWidget):
         self.vb = self.glw.addViewBox(row=0, col=0, lockAspect=True, invertY=True, enableMenu=False)
         self.img = pg.ImageItem()
         self.vb.addItem(self.img)
-        self.hist = pg.HistogramLUTItem(image=self.img, orientation="vertical", gradientPosition="right")
+        self.hist = pg.HistogramLUTItem(image=self.img, orientation="horizontal", gradientPosition="bottom")
         self.hist.gradient.hide()           # the LUT is ours (stretch, night mode); keep the level handles
-        self.glw.addItem(self.hist, row=0, col=1)
+        self.hist.vb.setMinimumHeight(30)
+        self.hist.setMaximumHeight(HIST_HEIGHT)
+        self.glw.addItem(self.hist, row=1, col=0)
+        self._auto_fit = True               # follow window resizes until the user zooms or pans
+        self.vb.sigRangeChangedManually.connect(lambda *_: setattr(self, "_auto_fit", False))
+        self.vb.sigResized.connect(lambda *_: self.fit() if self._auto_fit else None)
         self.hist.sigLevelsChanged.connect(self._levels_dragged)
 
         pen = pg.mkPen((90, 160, 255, 160), width=1)
@@ -221,6 +229,7 @@ class Viewer(QtWidgets.QWidget):
         self._place_crosshair()
 
     def fit(self):
+        self._auto_fit = True
         if self._image is not None:
             h, w = self._image.shape[:2]
             self.vb.setRange(QtCore.QRectF(0, 0, w, h), padding=0.01)
@@ -228,6 +237,7 @@ class Viewer(QtWidgets.QWidget):
     def zoom_1to1(self):
         if self._image is None:
             return
+        self._auto_fit = False
         h, w = self._image.shape[:2]
         vw, vh = self.vb.width(), self.vb.height()
         c = self.vb.viewRect().center()

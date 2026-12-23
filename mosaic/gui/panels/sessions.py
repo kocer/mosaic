@@ -278,7 +278,6 @@ class SessionsPanel(QtWidgets.QWidget):
         lay.addLayout(top)
         lay.addWidget(split, 1)
         lay.addLayout(bottom)
-        self.setMinimumWidth(560)
 
         # library events arrive in bursts (one per measured frame): redraw at most ~4 times a second
         self._refresh_timer = QtCore.QTimer(self)
