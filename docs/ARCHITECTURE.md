@@ -55,7 +55,7 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
 | `mount.error` | `message` | MountDevice |
 | `pointing.state` | `busy` (bool), `operation` ("solve", "sync", "center") | Pointing |
 | `pointing.progress` | `operation`, `iteration`, `max_iterations` (None outside centring), `stage` ("slewing", "settling", "exposing", "solving", "solved", "syncing"), `target_ra`, `target_dec`, `residual_arcsec`, `rotation_deg` (None until solved), `exposure_s` | Pointing |
-| `pointing.solved` | `solved` (pointing.Solved), `solution` (solver.Solution), `ra`, `dec` (J2000 of the sensor centre), `rotation_deg`, `flipped`, `scale_arcsec`, `binning` (None: an image of unknown binning), `source` ("camera" or "image"), `mount_offset_arcsec` (None without a mount), `image` | Pointing |
+| `pointing.solved` | `solved` (pointing.Solved), `solution` (solver.Solution), `ra`, `dec` (J2000 of the sensor centre), `rotation_deg`, `flipped`, `scale_arcsec`, `binning` (None: an image of unknown binning), `source` ("camera" or "image"), `mount_offset_arcsec` (None without a mount), `image`, `solver` (the backend that solved: "astrometry.net", "builtin"; "" if unknown) | Pointing |
 | `pointing.solve_failed` | `message`, `exposure_s`, `retry_exposure_s` (None: no retry left), `attempt` | Pointing |
 | `pointing.synced` | `ra`, `dec`, `correction_arcsec` (how far the mount was off), `rotation_deg` | Pointing |
 | `pointing.finished` | `operation`, `success`, `aborted` (bool), `message`, `iterations`, `residual_arcsec`, `solved`, `rotation_deg` | Pointing |
@@ -165,7 +165,37 @@ capture, calibration, plate solving, stacking, mosaics and planetary processing 
   group: a new session on POSIX, `CREATE_NEW_PROCESS_GROUP` on Windows; cancel and timeout end
   the whole tree, astrometry-engine included: `killpg` SIGTERM then SIGKILL, or `taskkill /T /F`;
   scale and position hints; `SolverUnavailable` when solve-field or the index files are missing) and the `Solution` (centre, scale, rotation, parity
-  from the WCS).
+  from the WCS; `solver` names the backend that solved it). The backend choice: `BACKENDS`
+  ("astrometry.net", "builtin", "builtin then astrometry.net"), saved as `backend` in
+  `<config>/mosaic/solver.json`; `make_solver(name)`; `ChainSolver` (the next solver runs when one
+  fails or is not installed; all but the last get half of the time left); `SelectableSolver`, the
+  app's one solver object (Pointing and the assembly hold it), which delegates to the backend set
+  at run time.
+* `core/quadindex.py` + `core/quadsolve.py`: the built-in plate solver (`QuadSolver`, the same
+  `solve()` and `Solution` as `AstrometryNet`; no subprocess, runs in the calling thread).
+  Catalogue: only the star POSITIONS of the astrometry.net index files (5203-5206 LITE, Gaia;
+  4107-4119, Tycho-2), read from their `kdtree_data_stars` tables (memory-mapped, read only);
+  their quads, codes and trees are not used. Brightness: the files' `sweep` byte (the order of
+  their HEALPix uniformisation, 0..255) gives each star a "rank density" rho (brighter stars per
+  deg^2 around it); rho < D selects the D locally brightest stars per deg^2 anywhere. Our index
+  (default `<data dir>/mosaic/quadindex`, `$MOSAIC_QUADINDEX_DIR`; built with
+  `python -m mosaic.core.quadsolve build [--region RA DEC R]...`): 27.7 M stars (rho < 600/deg^2,
+  sorted by 2 deg sky tile, positions as float32 unit vectors) and 40 M quads in 10 bands of quad
+  size 5.7'..181' (factors sqrt 2; fields of ~12' to ~5 deg), at most 3 per band cell (6 in the
+  smallest bands) and 8 per star, brightest first; codes as in astrometry.net (C, D in the frame
+  A = (0,0), B = (1,1); A/B and C/D symmetries removed, parity kept: the image is coded mirrored
+  too). 1.36 GB, 144 s with 16 workers (peak ~2 GB RAM in the main process). Solving: stars
+  (block-average by `downsample`, background map, `registration.detect_stars`: hot pixels and
+  saturated stars rejected); image quads in 4 pixel-size classes, each from 3x as many of the brightest stars as the index has
+  quad stars in such a field (20..150), C/D any two of the brightest 8 in the AB circle, coded as
+  seen and mirrored; looked up in batches of star depth (10, 20, 40, 80, 150 brightest) against
+  the bands the scale range allows (hinted: a k-d tree of the quads of the tiles in the search
+  radius; blind: the band's codes streamed in chunks against a k-d tree of the image codes, the
+  bands with the fewest quads first); a similarity hypothesis per match; verification: catalogue
+  stars of the field projected and matched, affine TAN refit with a shrinking radius, accepted
+  only if the binomial chance probability of that many matches is below 1e-12 (>= 5 beyond the
+  quad, near-similarity transform; a first match that chance explains at 1% ends a hypothesis
+  early). Header keys `QS_NMAT`, `QS_NREF`, `QS_LOGP`, `QS_RMS`, `QS_HYP` record the verification.
 * `core/skysim.py`: `SkySimTransport`, a `qhy178.sim.SimTransport` whose star field is the
   catalogue sky at the simulated mount's true pointing (precessed from JNow to J2000) through an
   `Optics` description (focal length, camera rotation, mirror). Stars come from the 5204-5206
@@ -313,6 +343,9 @@ rotation, scale, north and east arrows; in the theme's accent colour, red at nig
 the mount slews or a frame of another size arrives); the Equipment dialog offers the focal length
 that the last solved scale implies. The camera panel's simulated camera can show "random stars"
 or "sky at the simulated mount" (`mosaic --sim --sky`).
+The plate-solving group's "Solver" box chooses the backend (saved; disabled while Pointing is
+busy or a mosaic runs) and shows, in the theme's warning colour, why it cannot solve (no index
+built, no solve-field).
 
 Phase 4 additions: Mosaic panel (Tools > Plan a mosaic..., in the Plan workspace): a
 gnomonic sky map around the plan centre in degrees (east left, north up) with catalogue ellipses
@@ -354,8 +387,8 @@ only from the theme.
 ## Later phases
 
 2. Mount (Meade LX200 protocol: goto, sync, pulse guide) and plate solving (astrometry.net, then
-   an own quad-hash solver on a Gaia catalog); centre-on-target; field rotation. Done up to the
-   own solver: see "Core modules (phase 2)".
+   an own quad-hash solver on a Gaia catalog); centre-on-target; field rotation. Done, the
+   built-in solver included: see "Core modules (phase 2)".
 3. Registration and stacking; live stacking.
 3. Registration and stacking; live stacking (done: see the core modules above).
 4. Mosaic planning, capture (goto + solve per panel) and assembly (reprojection onto a common

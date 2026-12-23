@@ -1,7 +1,8 @@
 """Pointing by plate solving: solve what the camera sees, sync the mount to it, centre a target.
 
-`Pointing` combines a CameraDevice, a MountDevice and a solver (solver.AstrometryNet or anything
-with the same `solve()`). Its operations block the calling thread (run them off the GUI thread)
+`Pointing` combines a CameraDevice, a MountDevice and a solver (solver.AstrometryNet,
+quadsolve.QuadSolver, solver.ChainSolver, the app's solver.SelectableSolver, or anything with the
+same `solve()`). Its operations block the calling thread (run them off the GUI thread)
 and can be aborted from any other thread with `abort()`; only one runs at a time.
 
 The camera is used like the Sequencer does: `acquire(OWNER)` (which stops live view), exposures
@@ -346,8 +347,9 @@ class Pointing:
         self.bus.emit("pointing.solved", solved=solved, solution=sol, ra=solved.ra, dec=solved.dec,
                       rotation_deg=sol.rotation_deg, flipped=sol.flipped, scale_arcsec=sol.scale_arcsec,
                       binning=solved.binning, source=source, mount_offset_arcsec=off,
-                      image=image)
-        self.bus.log(f"solved: {sol.describe()}" + (f"; mount off by {_fmt_arcsec(off)}" if off is not None else ""))
+                      image=image, solver=getattr(sol, "solver", ""))
+        self.bus.log(f"solved: {sol.describe()}" + (f" ({sol.solver})" if getattr(sol, "solver", "") else "")
+                     + (f"; mount off by {_fmt_arcsec(off)}" if off is not None else ""))
         if binning:
             self._suggest_focal_length(sol, binning)
         return solved

@@ -13,8 +13,9 @@ Steps (`assemble`):
    medians in 8x8 blocks, and the blending weight: "feather" is min(1, d / feather_px) with d the
    distance (px) to the nearest invalid pixel or the image edge (`cv2.distanceTransform`); "average"
    is 1 on valid data; either times the weight map divided by its median.
-3. Plate solving of panels without a WCS (`solver.AstrometryNet`, in this process: solve-field
-   is its own process). Hints: the panel's planned centre (`MOSPRA`/`MOSPDEC`, written by the
+3. Plate solving of panels without a WCS (the solver given, the app's `solver.SelectableSolver`
+   in the GUI; default `solver.AstrometryNet`; called in this process: solve-field is its own
+   process, the built-in solver runs in the calling thread). Hints: the panel's planned centre (`MOSPRA`/`MOSPDEC`, written by the
    mosaic capture and kept in stacks) when it has one, else the position of the panels known so
    far; the scale of the panels known so far, else from FOCALLEN/XPIXSZ/XBINNING. A failed solve
    with hints is retried without the position, then blind.

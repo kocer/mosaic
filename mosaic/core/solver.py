@@ -1,4 +1,6 @@
-"""Plate solving through a local astrometry.net (`solve-field`) installation.
+"""Plate solving through a local astrometry.net (`solve-field`) installation, the choice between
+it and the built-in solver (core/quadsolve.py; `BACKENDS`, `make_solver`, `ChainSolver`,
+`SelectableSolver`), and the `Solution` both return.
 
 A solution is the frame's World Coordinate System (TAN projection, J2000): from it come the
 centre, the pixel scale, the field rotation and whether the image is mirrored. The rotation is
@@ -46,6 +48,7 @@ class Solution:
     shape: tuple               # (h, w) of the solved image
     header: dict = field(default_factory=dict)   # WCS keywords (CRVAL, CRPIX, CD, ...)
     elapsed_s: float = 0.0
+    solver: str = ""           # the backend that solved it ("astrometry.net", "builtin")
 
     def wcs(self):
         import warnings
@@ -166,6 +169,8 @@ def _group_alive(pgid):
 
 
 class AstrometryNet:
+    name = "astrometry.net"
+
     def __init__(self, index_dir=None, solve_field=None):
         self.index_dir = Path(index_dir or default_index_dir())
         self.solve_field = solve_field or shutil.which("solve-field")
@@ -243,6 +248,7 @@ class AstrometryNet:
             header = dict(fits.getheader(tmp / "out.wcs"))
         sol = solution_from_header({k: v for k, v in header.items() if k and k not in ("COMMENT", "HISTORY")}, shape)
         sol.elapsed_s = time.monotonic() - t0
+        sol.solver = self.name
         return sol
 
 
@@ -253,3 +259,123 @@ def _last_lines(text, n=3):
 
 def settings_path():
     return config_dir() / "solver.json"
+
+
+# --- backend choice ----------------------------------------------------------------------------------
+BACKENDS = ("astrometry.net", "builtin", "builtin then astrometry.net")
+DEFAULT_BACKEND = "astrometry.net"
+CHAIN_FIRST_SHARE = 0.5         # "builtin then astrometry.net": the built-in solver's share of the timeout
+
+
+def load_backend(path=None) -> str:
+    """The saved backend choice (solver.json in the config dir), DEFAULT_BACKEND if none."""
+    import json
+    try:
+        name = json.loads(Path(path or settings_path()).read_text()).get("backend")
+    except (OSError, ValueError, AttributeError):
+        return DEFAULT_BACKEND
+    return name if name in BACKENDS else DEFAULT_BACKEND
+
+
+def save_backend(name, path=None):
+    import json
+    if name not in BACKENDS:
+        raise ValueError(f"unknown solver backend {name!r} (one of {', '.join(BACKENDS)})")
+    p = Path(path or settings_path())
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        data = json.loads(p.read_text())
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data["backend"] = name
+    p.write_text(json.dumps(data, indent=1))
+
+
+class ChainSolver:
+    """Solvers tried in order: the next one runs when one cannot solve the image (or is not
+    installed). Every solver but the last gets CHAIN_FIRST_SHARE of the time that is left."""
+
+    def __init__(self, solvers):
+        self.solvers = list(solvers)
+        self.name = " then ".join(s.name for s in self.solvers)
+        self.index_dir = self.solvers[-1].index_dir
+
+    def available(self):
+        return any(s.available() for s in self.solvers)
+
+    def why_unavailable(self):
+        if self.available():
+            return ""
+        return "; ".join(s.why_unavailable() for s in self.solvers)
+
+    def solve(self, image, timeout_s=60.0, cancel: threading.Event | None = None, **kw) -> Solution:
+        t0 = time.monotonic()
+        errors = []
+        usable = [s for s in self.solvers if s.available()]
+        if not usable:
+            raise SolverUnavailable(self.why_unavailable())
+        for i, s in enumerate(usable):
+            left = timeout_s - (time.monotonic() - t0)
+            last = i == len(usable) - 1
+            budget = left if last else max(1.0, left * CHAIN_FIRST_SHARE)
+            try:
+                return s.solve(image, timeout_s=budget, cancel=cancel, **kw)
+            except SolverUnavailable as e:
+                errors.append(f"{s.name}: {e}")
+            except SolveError as e:
+                if cancel is not None and cancel.is_set():
+                    raise
+                errors.append(f"{s.name}: {e}")
+        raise SolveError("; ".join(errors))
+
+
+def make_solver(backend, index_dir=None, quadindex_dir=None):
+    """A solver for a backend name of BACKENDS. index_dir: the astrometry.net index files;
+    quadindex_dir: the built-in solver's index."""
+    from .quadsolve import QuadSolver
+    if backend == "astrometry.net":
+        return AstrometryNet(index_dir)
+    if backend == "builtin":
+        return QuadSolver(quadindex_dir, index_dir)
+    if backend == "builtin then astrometry.net":
+        return ChainSolver([QuadSolver(quadindex_dir, index_dir), AstrometryNet(index_dir)])
+    raise ValueError(f"unknown solver backend {backend!r} (one of {', '.join(BACKENDS)})")
+
+
+class SelectableSolver:
+    """The application's solver: delegates to the backend chosen at run time (`set_backend`),
+    so Pointing and the assembly keep one solver object while the user switches backends."""
+
+    def __init__(self, backend=None, index_dir=None, quadindex_dir=None):
+        self._index_dir, self._quadindex_dir = index_dir, quadindex_dir
+        self._lock = threading.Lock()
+        self.backend = None
+        self.current = None
+        self.set_backend(backend or DEFAULT_BACKEND)
+
+    def set_backend(self, backend):
+        solver = make_solver(backend, self._index_dir, self._quadindex_dir)
+        with self._lock:
+            self.backend, self.current = backend, solver
+
+    @property
+    def name(self):
+        return self.current.name
+
+    @property
+    def index_dir(self):
+        """The astrometry.net index files (also the built-in solver's star source)."""
+        return self.current.index_dir
+
+    def available(self):
+        return self.current.available()
+
+    def why_unavailable(self):
+        return self.current.why_unavailable()
+
+    def solve(self, image, **kw) -> Solution:
+        with self._lock:
+            solver = self.current
+        return solver.solve(image, **kw)
