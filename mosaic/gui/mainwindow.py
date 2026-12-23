@@ -21,7 +21,7 @@ from ..core.planetcapture import PlanetaryRecorder
 from ..core.profile import Profile
 from ..core.sequence import Sequencer
 from ..core.skysim import Optics
-from ..core.solver import AstrometryNet
+from ..core.solver import SelectableSolver, load_backend
 from ..core.stacking import StackRunner
 from ..core.storage import Storage
 from . import theme
@@ -57,7 +57,7 @@ class Context:
         self._sim_mount = None
         self._sky_catalogue = None
         self.mount = MountDevice(self.bus, sim_port_factory=self.sim_mount)
-        self.solver = AstrometryNet()
+        self.solver = SelectableSolver(load_backend())    # backend chosen in the Mount panel
         self.pointing = Pointing(self.bus, self.device, self.mount, self.solver, self.profile)
         self.storage = Storage(self.profile)
         self.sequencer = Sequencer(self.bus, self.device, self.storage)
@@ -425,7 +425,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(path, 5000)
 
     def solve_view(self):
-        """Plate-solve the image on screen (worker thread; solve-field runs as its own process)."""
+        """Plate-solve the image on screen on a worker thread (solve-field runs as its own process,
+        the built-in solver in that thread)."""
         img = self.viewer.image
         if img is None:
             self.ctx.error("nothing to solve: no image in the viewer")

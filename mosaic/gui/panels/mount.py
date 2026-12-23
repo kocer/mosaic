@@ -12,6 +12,7 @@ import re
 from PyQt6 import QtCore, QtWidgets
 
 from ...core import astro, catalog
+from ...core import solver as solver_mod
 from ...core.pointing import PointingBusy
 from ..bridge import run_async
 from .camera import ExposureEdit
@@ -96,6 +97,16 @@ class MountPanel(QtWidgets.QWidget):
         self.time_btn.clicked.connect(self.send_time)
 
         self.pointing = ctx.pointing
+        self.solver_choice = QtWidgets.QComboBox()
+        self.solver_choice.addItems(solver_mod.BACKENDS)
+        self.solver_choice.setToolTip("plate solver: astrometry.net (solve-field), the built-in quad solver, "
+                                      "or the built-in one first and astrometry.net if it fails")
+        backend = getattr(ctx.solver, "backend", None)
+        if backend in solver_mod.BACKENDS:
+            self.solver_choice.setCurrentText(backend)
+        self.solver_choice.currentTextChanged.connect(self.set_solver_backend)
+        self.solver_state = QtWidgets.QLabel("")
+        self.solver_state.setWordWrap(True)
         self.solve_exposure = ExposureEdit()
         self.solve_exposure.setValue(2.0)
         self.solve_exposure.setToolTip("exposure of the frames taken for plate solving (doubled after a failed solve)")
@@ -144,15 +155,18 @@ class MountPanel(QtWidgets.QWidget):
         tl.addWidget(self.sync_btn, 4, 1)
         ps = QtWidgets.QGroupBox("Plate solving")
         sl = QtWidgets.QGridLayout(ps)
-        sl.addWidget(QtWidgets.QLabel("Exposure"), 0, 0)
-        sl.addWidget(self.solve_exposure, 0, 1)
-        sl.addWidget(QtWidgets.QLabel("Tolerance"), 1, 0)
-        sl.addWidget(self.tolerance, 1, 1)
-        sl.addWidget(self.solve_sync_btn, 2, 0)
-        sl.addWidget(self.center_btn, 2, 1)
-        sl.addWidget(self.solve_progress, 3, 0)
-        sl.addWidget(self.abort_btn, 3, 1)
-        sl.addWidget(self.solve_info, 4, 0, 1, 2)
+        sl.addWidget(QtWidgets.QLabel("Solver"), 0, 0)
+        sl.addWidget(self.solver_choice, 0, 1)
+        sl.addWidget(self.solver_state, 1, 0, 1, 2)
+        sl.addWidget(QtWidgets.QLabel("Exposure"), 2, 0)
+        sl.addWidget(self.solve_exposure, 2, 1)
+        sl.addWidget(QtWidgets.QLabel("Tolerance"), 3, 0)
+        sl.addWidget(self.tolerance, 3, 1)
+        sl.addWidget(self.solve_sync_btn, 4, 0)
+        sl.addWidget(self.center_btn, 4, 1)
+        sl.addWidget(self.solve_progress, 5, 0)
+        sl.addWidget(self.abort_btn, 5, 1)
+        sl.addWidget(self.solve_info, 6, 0, 1, 2)
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(conn)
         lay.addWidget(pos)
@@ -163,6 +177,7 @@ class MountPanel(QtWidgets.QWidget):
         lay.addStretch()
         ctx.bridge.event.connect(self.on_event)
         self._set_connected(False)
+        self._show_solver_state()
 
     def _rescan(self):
         cur = self.port.currentText()
@@ -281,6 +296,24 @@ class MountPanel(QtWidgets.QWidget):
                   on_error=lambda e: self.ctx.error(f"time/site: {e}"))
 
     # --- plate solving -------------------------------------------------------------------------
+    def set_solver_backend(self, name):
+        """Switch the app's solver (the next solve uses it) and remember the choice."""
+        try:
+            self.ctx.solver.set_backend(name)
+            solver_mod.save_backend(name)
+        except (OSError, ValueError) as e:
+            self.ctx.error(f"solver: {e}")
+        self._show_solver_state()
+
+    def _show_solver_state(self):
+        """Warn (theme colour "warn") when the chosen backend cannot solve: no index, no solve-field."""
+        why = self.ctx.solver.why_unavailable() if hasattr(self.ctx.solver, "why_unavailable") else ""
+        self.solver_state.setText(why)
+        self.solver_state.setVisible(bool(why))
+        self.solver_state.setObjectName("warn" if why else "")
+        self.solver_state.style().unpolish(self.solver_state)
+        self.solver_state.style().polish(self.solver_state)
+
     def _update_solve_buttons(self):
         busy = self.pointing.busy
         camera_free = self._camera_owner in (None, self.ctx.device.LIVE)
@@ -288,6 +321,7 @@ class MountPanel(QtWidgets.QWidget):
         self.solve_sync_btn.setEnabled(ready)
         self.center_btn.setEnabled(ready)
         self.abort_btn.setEnabled(busy and not self._mosaic)      # the mosaic's centring: Mosaic panel
+        self.solver_choice.setEnabled(not busy and not self._mosaic)
         need = "" if self.mount.connected and self._camera_connected else "needs the mount and the camera connected"
         for w in (self.solve_sync_btn, self.center_btn):
             w.setStatusTip(need)

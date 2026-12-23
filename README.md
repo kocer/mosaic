@@ -22,7 +22,7 @@ Not affiliated with or endorsed by QHYCCD or Meade.
 | Calibration | Sigma-clipped master bias/dark/flat built in memory-bounded strips, a matched master library (by mode, exposure and age, since the camera has no temperature sensor), display-only live calibration |
 | Sessions | Browse nights, targets and frames; per-frame background, noise, star count, HFR, FWHM, eccentricity; automatic outlier flags; accept/reject |
 | Mount | Meade LX200 protocol (Autostar/AudioStar): goto, sync, stop, time and site upload, J2000 <-> JNow handled internally; a catalogue of ~13 000 NGC/IC/Messier objects |
-| Plate solving | Local astrometry.net with hints from the profile and the mount, falling back to blind; field rotation and image scale; centre-on-target loop (goto, solve, correct) |
+| Plate solving | Local astrometry.net or the built-in quad solver, with hints from the profile and the mount, falling back to blind; field rotation and image scale; centre-on-target loop (goto, solve, correct) |
 | Stacking | Star-triangle registration with RANSAC, OpenCV warping, calibrated and normalised weighted stacking (average, median, kappa-sigma, winsorized), live stacking during a sequence |
 | Mosaics | Panel layout on the tangent plane (overlap measured on the sky), auto-size to an object, resumable panel-by-panel capture with centring; assembly by reprojection onto one TAN frame with background matching and feathered blending |
 | Planetary | SER recording with an automatic ROI around the planet and dropped-frame report; lucky imaging (quality ranking, sub-pixel global and multi-point alignment, stacking) streamed through memory-mapped videos in worker processes; wavelet and Richardson-Lucy sharpening with live preview; derotation of Jupiter, Saturn and Mars from a built-in ephemeris |
@@ -54,6 +54,19 @@ camera gives on 400-1000 mm of focal length, the 5203-5206 "LITE" series (~4.4 G
 4107-4119 series (~340 MB, wide fields) work well; links are on
 [data.astrometry.net](https://data.astrometry.net/). Put them in
 `~/.local/share/mosaic/astrometry/` or point `MOSAIC_INDEX_DIR` at them.
+
+### Built-in solver
+
+mosaic also has its own plate solver (quad geometric hashing; Mount panel > Plate solving >
+Solver: "astrometry.net", "builtin" or "builtin then astrometry.net"). It takes only the star
+positions from the index files above and builds its own index from them, once:
+
+```sh
+python -m mosaic.core.quadsolve build      # whole sky: ~1.4 GB in ~/.local/share/mosaic/quadindex, 2-3 minutes, ~2 GB RAM
+```
+
+`MOSAIC_QUADINDEX_DIR` or `--out` put it elsewhere; `--region RA DEC RADIUS` builds a part of
+the sky. See docs/ARCHITECTURE.md for the method.
 
 ## Try it without hardware
 
