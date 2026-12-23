@@ -11,6 +11,7 @@ from ..core.assembly import AssemblyRunner
 from ..core.calibration import Library, LiveCalibration, MasterBuilder, StepTracker
 from ..core.camera import CameraDevice
 from ..core.events import Bus
+from ..core.guiding import Guider
 from ..core.mount import MountDevice, SimLX200Port
 from ..core.pointing import Pointing, PointingBusy
 from ..core.library import Library as SessionLibrary
@@ -29,6 +30,7 @@ from .bridge import QtBridge, run_async
 from .panels.assembly import AssemblyPanel
 from .panels.calibration import CalibrationPanel
 from .panels.camera import CameraPanel
+from .panels.guiding import GuidingPanel
 from .panels.log import LogPanel
 from .panels.mosaic import MosaicPanel
 from .panels.mount import MountPanel
@@ -52,7 +54,8 @@ class Context:
         # the simulated mount and the sky simulator share one telescope: the camera sees the
         # sky where the simulated mount really points (its pointing model is off on purpose)
         self.sim_mount_options = dict(pointing_error_deg=(0.5, -0.3), slew_noise_arcsec=5.0,
-                                      drift_arcsec_min=(1.0, 0.5))
+                                      drift_arcsec_min=(1.0, 0.5), pe_arcsec=6.0, pe_period_s=480.0,
+                                      dec_backlash_arcsec=6.0)
         self.sky_sim_options = {}            # extra SkySimTransport arguments (tests: time_scale)
         self.sky_optics = Optics(focal_length_mm=400.0, rotation_deg=15.0)   # the simulated telescope
         self._sim_mount = None
@@ -74,6 +77,7 @@ class Context:
         self.assembler = AssemblyRunner(self.bus, self.solver)
         self.planetary = PlanetaryRunner(self.bus)
         self.planet_recorder = PlanetaryRecorder(self.bus, self.device, self.profile)
+        self.guider = Guider(self.bus, self.device, self.mount, self.sequencer, self.profile)
         self.colors = theme.apply(app)
         self.camera_panel = None
         self.window = None
@@ -217,11 +221,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.mosaic_panel = MosaicPanel(ctx)
         self.assembly_panel = AssemblyPanel(ctx)
         self.planetary_panel = PlanetaryPanel(ctx)
+        self.guiding_panel = GuidingPanel(ctx)
         self.docks = {}
         for title, panel in (("Camera", self.camera_panel), ("Mount", self.mount_panel),
-                             ("Sequence", self.sequence_panel), ("Sessions", self.sessions_panel),
-                             ("Calibration", self.calibration_panel), ("Stack", self.stack_panel),
-                             ("Mosaic", self.mosaic_panel), ("Mosaic assembly", self.assembly_panel),
+                             ("Guiding", self.guiding_panel), ("Sequence", self.sequence_panel),
+                             ("Sessions", self.sessions_panel), ("Calibration", self.calibration_panel),
+                             ("Stack", self.stack_panel), ("Mosaic", self.mosaic_panel),
+                             ("Mosaic assembly", self.assembly_panel),
                              ("Planetary", self.planetary_panel), ("Log", self.log_panel)):
             self._dock(title, panel)
         # the sky map fills the centre in Plan; everywhere else the image does
@@ -360,6 +366,9 @@ class MainWindow(QtWidgets.QMainWindow):
         pl = t.addAction("Planetary...")
         pl.setToolTip("record planet videos, stack them (lucky imaging), sharpen, derotate (Planetary panel)")
         pl.triggered.connect(self.show_planetary_panel)
+        gu = t.addAction("Guiding...")
+        gu.setToolTip("calibrate and guide with the imaging camera: drift correction, dithering (Guiding panel)")
+        gu.triggered.connect(self.show_guiding_panel)
         rs = t.addAction("Rescan sessions")
         rs.setToolTip("re-read the storage folder into the Sessions panel")
         rs.triggered.connect(self.sessions_panel.rescan)
@@ -377,6 +386,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.mosaic_panel.apply_theme()
         self.assembly_panel.apply_theme()         # the footprint map takes ctx.colors
         self.planetary_panel.apply_theme()
+        self.guiding_panel.apply_theme()
         self.settings.setValue("night", on)
 
     def show_stack_panel(self):
@@ -390,6 +400,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def show_planetary_panel(self):
         self.workspaces.show_dock("Planetary")
+
+    def show_guiding_panel(self):
+        self.workspaces.show_dock("Guiding")
 
     def edit_profile(self):
         if ProfileDialog(self.ctx.profile, self, solved=self.ctx.pointing.last).exec():
@@ -515,6 +528,7 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             self.ctx.mosaic_runner.abort()
             self.ctx.mosaic_runner.wait(10)
+            self.ctx.guider.stop()                 # before the camera and the mount go away
             self.ctx.planet_recorder.stop()
             self.ctx.planet_recorder.wait(10)          # the SER is closed properly
             self.ctx.pointing.abort()
@@ -522,6 +536,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.ctx.sequencer.state != "idle":
                 self.ctx.sequencer.abort(controller=self.ctx.sequencer.controller)
                 self.ctx.sequencer.wait(10)
+            self.ctx.guider.close()
             self.ctx.device.disconnect(force=True)
             self.ctx.mount.disconnect()
             self.ctx.calib_builder.cancel()

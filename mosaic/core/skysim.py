@@ -83,6 +83,15 @@ class Optics:
         return 206.264806 * self.pixel_um / self.focal_length_mm
 
 
+@dataclass(frozen=True)
+class SkyPlanet:
+    """A limb-darkened disc at a fixed J2000 position (for planetary recording and guiding)."""
+    ra: float
+    dec: float
+    radius_px: float = 30.0
+    e_per_s: float = 2.0e5           # per pixel at the disc's centre
+
+
 class StarCatalogue:
     """Stars of the 5204-5206 index files by sky tile (1 deg bands of declination, each cut into
     ~1 deg wide RA cells), queried with query-starkd and kept in memory. A tile is queried once
@@ -215,6 +224,22 @@ def tier_flux(tier, jitter, base=3.2, step=0.7):
     return 10.0 ** (base + step * tier + jitter)
 
 
+def _draw_planet(img, header, planet: SkyPlanet):
+    x, y, ok = project(header, np.array([planet.ra]), np.array([planet.dec]))
+    r = planet.radius_px
+    if not ok[0]:
+        return
+    x0, x1 = max(0, int(x[0] - r) - 2), min(img.shape[1], int(x[0] + r) + 3)
+    y0, y1 = max(0, int(y[0] - r) - 2), min(img.shape[0], int(y[0] + r) + 3)
+    if x1 <= x0 or y1 <= y0:
+        return
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    d = np.hypot(xx - x[0], yy - y[0])
+    mu = np.sqrt(np.clip(1.0 - (d / r) ** 2, 0.0, 1.0))
+    edge = np.clip(r - d + 0.5, 0.0, 1.0)                    # antialiased limb
+    img[y0:y1, x0:x1] += (planet.e_per_s * edge * (0.5 + 0.5 * mu)).astype(np.float32)
+
+
 class SkySimTransport(SimTransport):
     """SimTransport rendering the catalogue sky at the true pointing of `mount_port` (a
     mount.SimLX200Port), through `optics`. The rendered field (full 3056x2048 image, electrons
@@ -223,7 +248,7 @@ class SkySimTransport(SimTransport):
     the driver exactly as for SimTransport."""
 
     def __init__(self, mount_port, optics: Optics | None = None, catalogue: StarCatalogue | None = None,
-                 flux_base=3.2, **kw):
+                 flux_base=3.2, planets=(), **kw):
         super().__init__(**kw)
         self.mount_port = mount_port
         self.optics = optics or Optics()
@@ -232,6 +257,7 @@ class SkySimTransport(SimTransport):
         if why:
             raise RuntimeError(f"sky simulator: {why}")
         self.flux_base = flux_base
+        self.planets = tuple(planets)
         self._sky_key = None
         self._sky = None
         self.renders = 0                # field redraws, and the time they took (catalogue included)
@@ -274,6 +300,8 @@ class SkySimTransport(SimTransport):
         radius = math.hypot(IMG_W, IMG_H) / 2 * o.scale_arcsec / 3600 + (r + 2) * o.scale_arcsec / 3600
         s_ra, s_dec, tier, jitter = self.catalogue.stars_near(ra, dec, radius)
         img = np.zeros((IMG_H, IMG_W), np.float32)
+        for p in self.planets:
+            _draw_planet(img, hdr, p)
         if len(s_ra) == 0:
             return img
         x, y, ok = project(hdr, s_ra, s_dec)
